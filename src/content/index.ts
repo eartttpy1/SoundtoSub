@@ -1,12 +1,14 @@
 import {
   DEFAULT_USER_SETTINGS,
   SETTINGS_STORAGE_KEY,
+  SUBTITLE_STREAM_PORT_NAME,
   isExtensionMessage,
   type SubtitlePayload,
   type UserSettings,
   type VideoFullscreenChangedMessage,
 } from '../types/messages';
 import { SubtitleOverlay, mergeUserSettings } from './overlay';
+import { VideoDelayer, computeSubtitleDisplayDelayMs } from './videoDelayer';
 
 interface DocumentWithWebkitFullscreen extends Document {
   webkitFullscreenElement?: Element | null;
@@ -75,10 +77,51 @@ function bootstrap(): void {
   }
   guardedWindow[INIT_GUARD_KEY] = true;
 
+  let activeSettings: UserSettings = DEFAULT_USER_SETTINGS;
+  let isCapturing = false;
+  const scheduledTimers = new Set<number>();
+
+  const clearScheduledSubtitles = (): void => {
+    for (const timerId of scheduledTimers) {
+      window.clearTimeout(timerId);
+    }
+    scheduledTimers.clear();
+  };
+
+  const scheduleDisplay = (
+    chunkTimestampMs: number | undefined,
+    renderFn: () => void,
+  ): void => {
+    const delayMs = computeSubtitleDisplayDelayMs(
+      chunkTimestampMs,
+      activeSettings.lookaheadDelayMs ?? 0,
+    );
+    if (delayMs <= 0) {
+      renderFn();
+      return;
+    }
+    const timerId = window.setTimeout(() => {
+      scheduledTimers.delete(timerId);
+      renderFn();
+    }, delayMs);
+    scheduledTimers.add(timerId);
+  };
+
   const overlay = new SubtitleOverlay(DEFAULT_USER_SETTINGS);
+  const videoDelayer = new VideoDelayer({
+    onUnavailable: (reason) => {
+      overlay.showStatus('capturing', reason);
+    },
+  });
+
+  const syncLookaheadState = (): void => {
+    videoDelayer.configure(activeSettings.lookaheadDelayMs ?? 0, isCapturing);
+  };
 
   void loadInitialSettings().then((settings) => {
+    activeSettings = settings;
     overlay.applySettings(settings);
+    syncLookaheadState();
   });
 
   let lastFullscreenState: boolean | null = null;
@@ -106,19 +149,27 @@ function bootstrap(): void {
   document.addEventListener('fullscreenchange', notifyFullscreenChange);
   document.addEventListener('webkitfullscreenchange', notifyFullscreenChange);
 
-  chrome.runtime.onMessage.addListener((rawMessage: unknown) => {
+  const handleIncomingMessage = (rawMessage: unknown): boolean => {
     if (!isExtensionMessage(rawMessage)) {
       return false;
     }
 
     switch (rawMessage.type) {
+      case 'SUBTITLE_STREAM_CHUNK':
+        scheduleDisplay(rawMessage.timestamp, () => {
+          overlay.showStreamChunk(rawMessage);
+        });
+        return false;
+
       case 'SUBTITLE_INTERIM':
-        overlay.showSubtitle({
-          ...rawMessage.payload,
-          sequenceId: rawMessage.sequenceId,
-          utteranceId: rawMessage.utteranceId,
-          isFinal: false,
-          latencyMs: rawMessage.latencyMs ?? rawMessage.payload.latencyMs,
+        scheduleDisplay(rawMessage.payload.timestamp, () => {
+          overlay.showSubtitle({
+            ...rawMessage.payload,
+            sequenceId: rawMessage.sequenceId,
+            utteranceId: rawMessage.utteranceId,
+            isFinal: false,
+            latencyMs: rawMessage.latencyMs ?? rawMessage.payload.latencyMs,
+          });
         });
         return false;
 
@@ -131,22 +182,59 @@ function bootstrap(): void {
           isFinal: true,
           latencyMs: rawMessage.latencyMs ?? rawMessage.payload.latencyMs,
         };
-        overlay.showSubtitle(enriched);
         appendSubtitleHistory(enriched);
+        scheduleDisplay(enriched.timestamp, () => {
+          overlay.showSubtitle(enriched);
+        });
         return false;
       }
 
       case 'STATUS_UPDATE':
+        isCapturing =
+          rawMessage.status === 'starting' || rawMessage.status === 'capturing';
+        if (!isCapturing) {
+          clearScheduledSubtitles();
+        }
+        syncLookaheadState();
         overlay.showStatus(rawMessage.status, rawMessage.message, rawMessage.error);
         return false;
 
       case 'SETTINGS_UPDATED':
-        overlay.applySettings(rawMessage.settings);
+        activeSettings = mergeUserSettings(rawMessage.settings);
+        overlay.applySettings(activeSettings);
+        syncLookaheadState();
         return false;
 
       default:
         return false;
     }
+  };
+
+  // Long-lived Port relay with automatic reconnect when the Service Worker wakes.
+  let reconnectTimer: number | null = null;
+  const connectStreamPort = (): void => {
+    try {
+      const port = chrome.runtime.connect({ name: SUBTITLE_STREAM_PORT_NAME });
+      port.onMessage.addListener((msg: unknown) => {
+        handleIncomingMessage(msg);
+      });
+      port.onDisconnect.addListener(() => {
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+        }
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          connectStreamPort();
+        }, 1000);
+      });
+    } catch {
+      // Extension context may be invalidated after reload.
+    }
+  };
+  connectStreamPort();
+
+  chrome.runtime.onMessage.addListener((rawMessage: unknown) => {
+    return handleIncomingMessage(rawMessage);
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -155,9 +243,11 @@ function bootstrap(): void {
     }
     const settingsChange = changes[SETTINGS_STORAGE_KEY];
     if (settingsChange?.newValue) {
-      overlay.applySettings(
-        mergeUserSettings(settingsChange.newValue as Partial<UserSettings>),
+      activeSettings = mergeUserSettings(
+        settingsChange.newValue as Partial<UserSettings>,
       );
+      overlay.applySettings(activeSettings);
+      syncLookaheadState();
     }
   });
 }

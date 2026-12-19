@@ -14,7 +14,7 @@ interface PcmProcessorOptions {
 }
 
 const DEFAULT_TARGET_SAMPLE_RATE = 16000;
-const DEFAULT_FRAME_SIZE = 512; // 32 ms at 16 kHz
+const DEFAULT_FRAME_SIZE = 1600; // 100 ms at 16 kHz (3,200 bytes Int16 PCM)
 
 function parseProcessorOptions(raw: unknown): Required<PcmProcessorOptions> {
   const opts = typeof raw === 'object' && raw !== null ? (raw as PcmProcessorOptions) : {};

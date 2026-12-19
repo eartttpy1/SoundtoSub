@@ -1,13 +1,22 @@
 import {
   DEFAULT_USER_SETTINGS,
   SETTINGS_STORAGE_KEY,
+  SUBTITLE_STREAM_PORT_NAME,
   isExtensionMessage,
   type CaptureStatus,
   type ExtensionMessage,
   type MessageResponse,
   type StatusUpdateMessage,
+  type SubtitleFinalMessage,
+  type SubtitleInterimMessage,
+  type SubtitleStreamChunkMessage,
   type UserSettings,
 } from '../types/messages';
+
+type StreamRelayMessage =
+  | SubtitleInterimMessage
+  | SubtitleFinalMessage
+  | SubtitleStreamChunkMessage;
 import { WindowFullscreenManager } from './windowFullscreen';
 
 const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen/offscreen.html';
@@ -28,6 +37,88 @@ let currentStatus: CaptureStatus = 'idle';
 let creatingOffscreen: Promise<void> | null = null;
 
 const windowFullscreenManager = new WindowFullscreenManager();
+
+// Long-lived subtitle streaming ports keyed by tabId for low-overhead ordered delivery.
+const contentStreamPorts = new Map<number, chrome.runtime.Port>();
+const popupStreamPorts = new Set<chrome.runtime.Port>();
+
+function relayStreamToTab(tabId: number, message: StreamRelayMessage): void {
+  const port = contentStreamPorts.get(tabId);
+  if (port) {
+    try {
+      port.postMessage({ ...message, target: 'content' });
+      return;
+    } catch {
+      contentStreamPorts.delete(tabId);
+    }
+  }
+  void safeSendToTab(tabId, { ...message, target: 'content' });
+}
+
+function relayStreamToPopups(message: StreamRelayMessage): void {
+  for (const port of popupStreamPorts) {
+    try {
+      port.postMessage({ ...message, target: 'popup' });
+    } catch {
+      popupStreamPorts.delete(port);
+    }
+  }
+}
+
+function handleIncomingStreamMessage(rawMessage: unknown): void {
+  if (!isExtensionMessage(rawMessage)) {
+    return;
+  }
+  if (
+    rawMessage.type !== 'SUBTITLE_STREAM_CHUNK' &&
+    rawMessage.type !== 'SUBTITLE_INTERIM' &&
+    rawMessage.type !== 'SUBTITLE_FINAL'
+  ) {
+    return;
+  }
+  if (rawMessage.target === 'content') {
+    return;
+  }
+
+  relayStreamToPopups(rawMessage);
+
+  void getActiveCaptureTarget().then((target) => {
+    if (typeof target.tabId === 'number') {
+      relayStreamToTab(target.tabId, rawMessage);
+    }
+  });
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== SUBTITLE_STREAM_PORT_NAME) {
+    return;
+  }
+
+  const tabId = port.sender?.tab?.id;
+  if (typeof tabId === 'number') {
+    contentStreamPorts.set(tabId, port);
+    port.onDisconnect.addListener(() => {
+      if (contentStreamPorts.get(tabId) === port) {
+        contentStreamPorts.delete(tabId);
+      }
+    });
+    return;
+  }
+
+  const senderUrl = port.sender?.url ?? '';
+  if (senderUrl.includes('/popup/')) {
+    popupStreamPorts.add(port);
+    port.onDisconnect.addListener(() => {
+      popupStreamPorts.delete(port);
+    });
+    return;
+  }
+
+  // Offscreen (or extension producer) port forwarding ordered subtitle chunks.
+  port.onMessage.addListener((rawMessage: unknown) => {
+    handleIncomingStreamMessage(rawMessage);
+  });
+});
 
 async function saveActiveCaptureTarget(
   tabId: number | null,
@@ -367,42 +458,44 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
       return false;
     }
 
+    case 'SUBTITLE_STREAM_CHUNK':
     case 'SUBTITLE_INTERIM':
     case 'SUBTITLE_FINAL': {
-      if (rawMessage.target === 'content') {
-        return false;
-      }
-      if (typeof activeTabId === 'number') {
-        void safeSendToTab(activeTabId, {
-          ...rawMessage,
-          target: 'content',
-        });
-      }
+      handleIncomingStreamMessage(rawMessage);
       return false;
     }
 
     case 'STATUS_UPDATE': {
       currentStatus = rawMessage.status;
-      void persistStatus({
-        status: rawMessage.status,
-        tabId: rawMessage.tabId ?? activeTabId ?? undefined,
-        message: rawMessage.message,
-        error: rawMessage.error,
-      });
-      if (rawMessage.target !== 'content' && typeof activeTabId === 'number') {
-        void safeSendToTab(activeTabId, {
-          ...rawMessage,
-          target: 'content',
+      void getActiveCaptureTarget().then((target) => {
+        const resolvedTabId = rawMessage.tabId ?? target.tabId ?? undefined;
+        void persistStatus({
+          status: rawMessage.status,
+          tabId: resolvedTabId,
+          message: rawMessage.message,
+          error: rawMessage.error,
         });
-      }
+        if (rawMessage.target !== 'content' && typeof resolvedTabId === 'number') {
+          return safeSendToTab(resolvedTabId, {
+            ...rawMessage,
+            target: 'content',
+          });
+        }
+        return undefined;
+      });
       return false;
     }
 
     case 'SETTINGS_UPDATED': {
-      if (typeof activeTabId === 'number' && rawMessage.target !== 'content') {
-        void safeSendToTab(activeTabId, {
-          ...rawMessage,
-          target: 'content',
+      if (rawMessage.target !== 'content') {
+        void getActiveCaptureTarget().then((target) => {
+          if (typeof target.tabId === 'number') {
+            return safeSendToTab(target.tabId, {
+              ...rawMessage,
+              target: 'content',
+            });
+          }
+          return undefined;
         });
       }
       if (rawMessage.target !== 'offscreen') {
@@ -446,6 +539,7 @@ chrome.tabCapture.onStatusChanged.addListener((info) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  contentStreamPorts.delete(tabId);
   void getActiveCaptureTarget().then((target) => {
     if (tabId === target.tabId) {
       void handleStopCapture();

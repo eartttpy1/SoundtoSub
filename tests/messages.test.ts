@@ -19,6 +19,10 @@ describe('DEFAULT_USER_SETTINGS', () => {
     expect(DEFAULT_USER_SETTINGS.sourceLang).toBe('ja');
     expect(DEFAULT_USER_SETTINGS.targetLang).toBe('th');
     expect(DEFAULT_USER_SETTINGS.dualSub).toBe(true);
+    expect(DEFAULT_USER_SETTINGS.syncProfile).toBe('balanced');
+    expect(DEFAULT_USER_SETTINGS.wordRevealMode).toBe('smooth');
+    expect(DEFAULT_USER_SETTINGS.showStreamingCursor).toBe(true);
+    expect(DEFAULT_USER_SETTINGS.lookaheadDelayMs).toBe(0);
     expect(DEFAULT_USER_SETTINGS.glossary).toEqual([]);
   });
 
@@ -56,12 +60,33 @@ describe('isExtensionMessage', () => {
     {
       type: 'SUBTITLE_INTERIM',
       target: 'content',
+      sequenceId: 1,
+      utteranceId: 'utt-1',
+      isFinal: false,
+      latencyMs: 320,
       payload: { ...samplePayload, isFinal: false },
     },
     {
       type: 'SUBTITLE_FINAL',
       target: 'content',
+      sequenceId: 2,
+      utteranceId: 'utt-1',
+      isFinal: true,
+      latencyMs: 410,
       payload: samplePayload,
+    },
+    {
+      type: 'SUBTITLE_STREAM_CHUNK',
+      target: 'content',
+      utteranceId: 'utt-1',
+      sequenceId: 3,
+      revision: 1,
+      sourceText: 'こんにちは',
+      translatedText: 'สวัสดี',
+      isStreaming: true,
+      isFinal: false,
+      ttftMs: 190,
+      totalLatencyMs: 240,
     },
     {
       type: 'STATUS_UPDATE',
@@ -93,6 +118,7 @@ describe('isExtensionMessage', () => {
       'INIT_AUDIO',
       'SUBTITLE_INTERIM',
       'SUBTITLE_FINAL',
+      'SUBTITLE_STREAM_CHUNK',
       'STATUS_UPDATE',
       'SETTINGS_UPDATED',
       'VIDEO_FULLSCREEN_CHANGED',

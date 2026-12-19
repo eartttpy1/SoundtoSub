@@ -48,6 +48,10 @@ export const SYNC_PROFILE_CONFIG: Record<SyncProfile, SyncProfileConfig> = {
   },
 };
 
+export type WordRevealMode = 'instant' | 'smooth';
+
+export const SUBTITLE_STREAM_PORT_NAME = 'subtitle-stream';
+
 export interface UserSettings {
   provider: TranslationProvider;
   /** Stored strictly in chrome.storage.local only (BYOK). Never hardcode keys. */
@@ -56,6 +60,13 @@ export interface UserSettings {
   targetLang: string;
   dualSub: boolean;
   syncProfile: SyncProfile;
+  wordRevealMode: WordRevealMode;
+  showStreamingCursor: boolean;
+  /**
+   * Lookahead broadcast delay in ms (0 = off, 2000-5000 = delay video & audio
+   * playback so AI translates ahead of what you see/hear for ~0 ms lip-sync).
+   */
+  lookaheadDelayMs: number;
   glossary: GlossaryEntry[];
   subtitleStyle: SubtitleStyle;
 }
@@ -69,6 +80,9 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   targetLang: 'th',
   dualSub: true,
   syncProfile: 'balanced',
+  wordRevealMode: 'smooth',
+  showStreamingCursor: true,
+  lookaheadDelayMs: 0,
   glossary: [],
   subtitleStyle: {
     fontSize: 24,
@@ -88,6 +102,7 @@ export interface SubtitlePayload {
   translatedText: string;
   timestamp: number;
   isFinal: boolean;
+  durationMs?: number;
   sequenceId?: number;
   utteranceId?: string;
   latencyMs?: number;
@@ -118,8 +133,12 @@ export interface SubtitleInterimMessage {
   target?: 'background' | 'content';
   sequenceId: number;
   utteranceId: string;
+  revision?: number;
+  isStreaming?: boolean;
   isFinal: false;
   latencyMs?: number;
+  ttftMs?: number;
+  totalLatencyMs?: number;
   payload: SubtitlePayload;
 }
 
@@ -128,9 +147,29 @@ export interface SubtitleFinalMessage {
   target?: 'background' | 'content';
   sequenceId: number;
   utteranceId: string;
+  revision?: number;
+  isStreaming?: false;
   isFinal: true;
   latencyMs?: number;
+  ttftMs?: number;
+  totalLatencyMs?: number;
   payload: SubtitlePayload;
+}
+
+export interface SubtitleStreamChunkMessage {
+  type: 'SUBTITLE_STREAM_CHUNK';
+  target?: 'background' | 'content' | 'popup';
+  utteranceId: string;
+  sequenceId: number;
+  revision: number;
+  sourceText: string;
+  translatedText: string;
+  isStreaming: boolean;
+  isFinal: boolean;
+  durationMs?: number;
+  ttftMs?: number;
+  totalLatencyMs?: number;
+  timestamp?: number;
 }
 
 export interface StatusUpdateMessage {
@@ -162,6 +201,7 @@ export type ExtensionMessage =
   | InitAudioMessage
   | SubtitleInterimMessage
   | SubtitleFinalMessage
+  | SubtitleStreamChunkMessage
   | StatusUpdateMessage
   | SettingsUpdatedMessage
   | VideoFullscreenChangedMessage;
@@ -183,6 +223,7 @@ export function isExtensionMessage(value: unknown): value is ExtensionMessage {
     type === 'INIT_AUDIO' ||
     type === 'SUBTITLE_INTERIM' ||
     type === 'SUBTITLE_FINAL' ||
+    type === 'SUBTITLE_STREAM_CHUNK' ||
     type === 'STATUS_UPDATE' ||
     type === 'SETTINGS_UPDATED' ||
     type === 'VIDEO_FULLSCREEN_CHANGED'

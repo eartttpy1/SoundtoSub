@@ -2,9 +2,17 @@ import {
   DEFAULT_USER_SETTINGS,
   type CaptureStatus,
   type SubtitlePayload,
+  type SubtitleStreamChunkMessage,
   type SubtitleStyle,
   type UserSettings,
 } from '../types/messages';
+import { StreamRevisionGuard } from '../services/sseParser';
+import {
+  AdaptiveRevealQueue,
+  computeSpeechPaceMs,
+  countVisibleWords,
+  type AdaptiveRevealSnapshot,
+} from './wordSegmenter';
 
 const HOST_ELEMENT_ID = 'livesub-jp-th-host';
 const AUTO_CLEAR_MS = 4500;
@@ -131,6 +139,7 @@ const OVERLAY_STYLES = `
     left: 50%;
     display: flex;
     justify-content: center;
+    align-items: flex-end;
     max-width: min(92vw, 1100px);
     pointer-events: none;
     will-change: transform;
@@ -143,10 +152,10 @@ const OVERLAY_STYLES = `
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-end;
     gap: 0.2em;
-    min-width: 160px;
-    min-height: 2.6em;
+    min-width: 180px;
+    min-height: 2.9em;
     padding: 0.42em 0.85em;
     border-radius: 10px;
     text-align: center;
@@ -173,9 +182,8 @@ const OVERLAY_STYLES = `
   }
 
   .subtitle-box[data-state="interim"][data-visible="true"] {
-    opacity: 0.78;
-    border-color: rgba(255, 255, 255, 0.28);
-    border-style: dashed;
+    opacity: 0.84;
+    border-color: rgba(255, 255, 255, 0.24);
   }
 
   .subtitle-box[data-dragging="true"] {
@@ -196,6 +204,44 @@ const OVERLAY_STYLES = `
     font-weight: 600;
     line-height: 1.38;
     min-height: 1.38em;
+  }
+
+  .word-committed {
+    opacity: 1;
+  }
+
+  .word-active {
+    display: inline;
+    animation: word-fade-in 140ms ease-out forwards;
+  }
+
+  @keyframes word-fade-in {
+    from {
+      opacity: 0.55;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .stream-cursor {
+    display: inline-block;
+    width: 0.42em;
+    height: 0.42em;
+    margin-left: 0.28em;
+    border-radius: 50%;
+    background: #38bdf8;
+    vertical-align: middle;
+    animation: cursor-blink 850ms ease-in-out infinite;
+  }
+
+  @keyframes cursor-blink {
+    0%, 100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.2;
+    }
   }
 
   .subtitle-box[data-state="interim"] .sub-source,
@@ -254,7 +300,12 @@ export class SubtitleOverlay {
   private readonly anchor: HTMLDivElement;
   private readonly box: HTMLDivElement;
   private readonly sourceLine: HTMLDivElement;
+  private readonly sourceCommitted: HTMLSpanElement;
+  private readonly sourceActive: HTMLSpanElement;
   private readonly targetLine: HTMLDivElement;
+  private readonly targetCommitted: HTMLSpanElement;
+  private readonly targetActive: HTMLSpanElement;
+  private readonly streamCursor: HTMLSpanElement;
   private readonly statusPill: HTMLDivElement;
   private readonly statusText: HTMLSpanElement;
 
@@ -262,6 +313,19 @@ export class SubtitleOverlay {
   private currentSubtitle: SubtitlePayload | null = null;
   private currentUtteranceId: string | null = null;
   private lastSequenceId = 0;
+  private isCurrentlyStreaming = false;
+  private readonly streamGuard = new StreamRevisionGuard();
+  private readonly sourceRevealQueue = new AdaptiveRevealQueue({
+    stepIntervalMs: 140,
+    catchUpThreshold: 6,
+    catchUpBatchSize: 3,
+  });
+  private readonly targetRevealQueue = new AdaptiveRevealQueue({
+    stepIntervalMs: 140,
+    catchUpThreshold: 6,
+    catchUpBatchSize: 3,
+  });
+  private revealRafId: number | null = null;
   private hideSubtitleTimer: number | null = null;
   private hideStatusTimer: number | null = null;
   private layoutRafId: number | null = null;
@@ -323,9 +387,21 @@ export class SubtitleOverlay {
 
     this.sourceLine = document.createElement('div');
     this.sourceLine.className = 'sub-source';
+    this.sourceCommitted = document.createElement('span');
+    this.sourceCommitted.className = 'word-committed';
+    this.sourceActive = document.createElement('span');
+    this.sourceActive.className = 'active-slot';
+    this.sourceLine.append(this.sourceCommitted, this.sourceActive);
 
     this.targetLine = document.createElement('div');
     this.targetLine.className = 'sub-target';
+    this.targetCommitted = document.createElement('span');
+    this.targetCommitted.className = 'word-committed';
+    this.targetActive = document.createElement('span');
+    this.targetActive.className = 'active-slot';
+    this.streamCursor = document.createElement('span');
+    this.streamCursor.className = 'stream-cursor hidden';
+    this.targetLine.append(this.targetCommitted, this.targetActive, this.streamCursor);
 
     this.box.append(this.sourceLine, this.targetLine);
     this.anchor.append(this.box);
@@ -462,6 +538,7 @@ export class SubtitleOverlay {
   public destroy(): void {
     this.clearHideSubtitleTimer();
     this.clearHideStatusTimer();
+    this.stopRevealLoop();
     if (this.layoutRafId !== null) {
       window.cancelAnimationFrame(this.layoutRafId);
       this.layoutRafId = null;
@@ -485,9 +562,10 @@ export class SubtitleOverlay {
   public applySettings(nextSettings: UserSettings): void {
     this.settings = mergeUserSettings(nextSettings);
     this.applyStyle(this.settings.subtitleStyle);
-    if (this.currentSubtitle) {
+    if (this.currentSubtitle && this.revealRafId === null) {
       this.renderSubtitleContent(this.currentSubtitle);
     }
+    this.updateStreamingCursor();
     this.applyAnchorTransform();
   }
 
@@ -511,6 +589,101 @@ export class SubtitleOverlay {
     }
   }
 
+  /**
+   * Handles true word-by-word streaming subtitle chunks with `(sequenceId, revision)`
+   * ordering guard, independent JP/source rendering, Thai/JP-safe LCP word diffing,
+   * and smooth adaptive reveal queue.
+   */
+  public showStreamChunk(chunk: SubtitleStreamChunkMessage): void {
+    if (!this.streamGuard.accept(chunk.sequenceId, chunk.revision)) {
+      return;
+    }
+
+    const isNewUtterance = this.currentUtteranceId !== chunk.utteranceId;
+    if (isNewUtterance) {
+      this.sourceRevealQueue.reset();
+      this.targetRevealQueue.reset();
+    }
+
+    this.syncMountParent();
+    this.currentUtteranceId = chunk.utteranceId;
+    this.lastSequenceId = chunk.sequenceId;
+    this.isCurrentlyStreaming = chunk.isStreaming;
+
+    const payload: SubtitlePayload = {
+      id: chunk.utteranceId,
+      utteranceId: chunk.utteranceId,
+      sequenceId: chunk.sequenceId,
+      durationMs: chunk.durationMs,
+      sourceText: chunk.sourceText,
+      translatedText: chunk.translatedText,
+      timestamp: chunk.timestamp ?? Date.now(),
+      isFinal: chunk.isFinal,
+      latencyMs: chunk.totalLatencyMs,
+    };
+    this.currentSubtitle = payload;
+
+    const hasSource = chunk.sourceText.trim().length > 0;
+    const hasTarget = chunk.translatedText.trim().length > 0;
+    if (!hasSource && !hasTarget) {
+      return;
+    }
+
+    const revealMode = this.settings.wordRevealMode ?? 'smooth';
+    const lookaheadActive = (this.settings.lookaheadDelayMs ?? 0) > 0;
+    const isInstant = revealMode === 'instant';
+    const targetText = this.settings.dualSub
+      ? chunk.translatedText
+      : chunk.translatedText || chunk.sourceText;
+
+    const sourceRevealing = this.applyPacedLine(
+      this.settings.dualSub && hasSource,
+      this.sourceRevealQueue,
+      this.sourceCommitted,
+      this.sourceActive,
+      this.sourceLine,
+      chunk.sourceText,
+      this.settings.sourceLang || 'ja',
+      chunk.durationMs,
+      isInstant,
+      lookaheadActive,
+    );
+
+    const targetRevealing = this.applyPacedLine(
+      targetText.trim().length > 0,
+      this.targetRevealQueue,
+      this.targetCommitted,
+      this.targetActive,
+      this.targetLine,
+      targetText,
+      this.settings.targetLang || 'th',
+      chunk.durationMs,
+      isInstant,
+      lookaheadActive,
+    );
+
+    this.updateStreamingCursor();
+
+    this.box.dataset.state = chunk.isFinal ? 'final' : 'interim';
+    this.box.dataset.visible = 'true';
+    this.box.dataset.utteranceId = chunk.utteranceId;
+
+    if (sourceRevealing || targetRevealing) {
+      this.startRevealLoop();
+    } else {
+      this.stopRevealLoop();
+    }
+
+    if (isNewUtterance || this.box.getBoundingClientRect().width === 0) {
+      this.applyAnchorTransform();
+    }
+
+    this.clearHideSubtitleTimer();
+    this.hideSubtitleTimer = window.setTimeout(() => {
+      this.hideSubtitle();
+    }, AUTO_CLEAR_MS + (lookaheadActive && chunk.durationMs ? chunk.durationMs : 0));
+  }
+
   public showSubtitle(payload: SubtitlePayload): void {
     // Out-of-order guard: drop stale translations carrying an older sequenceId.
     if (
@@ -525,17 +698,87 @@ export class SubtitleOverlay {
 
     const incomingUtteranceId = payload.utteranceId ?? payload.id;
     const isSameUtterance = this.currentUtteranceId === incomingUtteranceId;
+    const lookaheadActive = (this.settings.lookaheadDelayMs ?? 0) > 0;
+
+    // If this exact utterance is already being smoothly revealed via streaming chunks,
+    // do not cancel the animation and snap the full sentence on screen.
+    if (
+      isSameUtterance &&
+      (this.settings.wordRevealMode ?? 'smooth') === 'smooth' &&
+      (this.sourceRevealQueue.pendingCount > 0 ||
+        this.targetRevealQueue.pendingCount > 0 ||
+        this.revealRafId !== null)
+    ) {
+      this.currentSubtitle = payload;
+      this.isCurrentlyStreaming = false;
+      this.updateStreamingCursor();
+      this.box.dataset.state = payload.isFinal ? 'final' : 'interim';
+      this.clearHideSubtitleTimer();
+      this.hideSubtitleTimer = window.setTimeout(() => {
+        this.hideSubtitle();
+      }, AUTO_CLEAR_MS + (lookaheadActive && payload.durationMs ? payload.durationMs : 0));
+      return;
+    }
 
     this.syncMountParent();
     this.currentUtteranceId = incomingUtteranceId;
     this.currentSubtitle = payload;
+    this.isCurrentlyStreaming = false;
 
-    const hasContent = this.renderSubtitleContent(payload);
-    if (!hasContent) {
+    const hasSource = payload.sourceText.trim().length > 0;
+    const hasTarget = payload.translatedText.trim().length > 0;
+    if (!hasSource && !hasTarget) {
       this.hideSubtitle();
       return;
     }
 
+    const revealMode = this.settings.wordRevealMode ?? 'smooth';
+    if (revealMode === 'smooth') {
+      if (!isSameUtterance) {
+        this.sourceRevealQueue.reset();
+        this.targetRevealQueue.reset();
+      }
+      const targetText = this.settings.dualSub
+        ? payload.translatedText.trim()
+        : payload.translatedText.trim() || payload.sourceText.trim();
+
+      const sourceRevealing = this.applyPacedLine(
+        this.settings.dualSub && hasSource,
+        this.sourceRevealQueue,
+        this.sourceCommitted,
+        this.sourceActive,
+        this.sourceLine,
+        payload.sourceText.trim(),
+        this.settings.sourceLang || 'ja',
+        payload.durationMs,
+        false,
+        lookaheadActive,
+      );
+      const targetRevealing = this.applyPacedLine(
+        targetText.length > 0,
+        this.targetRevealQueue,
+        this.targetCommitted,
+        this.targetActive,
+        this.targetLine,
+        targetText,
+        this.settings.targetLang || 'th',
+        payload.durationMs,
+        false,
+        lookaheadActive,
+      );
+      if (sourceRevealing || targetRevealing) {
+        this.startRevealLoop();
+      } else {
+        this.stopRevealLoop();
+      }
+    } else {
+      this.stopRevealLoop();
+      this.sourceRevealQueue.reset();
+      this.targetRevealQueue.reset();
+      this.renderSubtitleContent(payload);
+    }
+
+    this.updateStreamingCursor();
     this.box.dataset.state = payload.isFinal ? 'final' : 'interim';
     this.box.dataset.visible = 'true';
     this.box.dataset.utteranceId = incomingUtteranceId;
@@ -544,11 +787,119 @@ export class SubtitleOverlay {
       this.applyAnchorTransform();
     }
 
-    // Auto-clear after 4.5s without any new speech update so stale captions fade out smoothly.
+    // Auto-clear after 4.5s (+ utterance duration in lookahead mode) so captions finish smoothly.
     this.clearHideSubtitleTimer();
     this.hideSubtitleTimer = window.setTimeout(() => {
       this.hideSubtitle();
-    }, AUTO_CLEAR_MS);
+    }, AUTO_CLEAR_MS + (lookaheadActive && payload.durationMs ? payload.durationMs : 0));
+  }
+
+  private applyPacedLine(
+    visible: boolean,
+    queue: AdaptiveRevealQueue,
+    committedEl: HTMLSpanElement,
+    activeEl: HTMLSpanElement,
+    lineEl: HTMLDivElement,
+    text: string,
+    lang: string,
+    durationMs: number | undefined,
+    isInstant: boolean,
+    lookaheadActive: boolean,
+  ): boolean {
+    if (!visible || !text.trim()) {
+      queue.reset();
+      committedEl.textContent = '';
+      activeEl.textContent = '';
+      lineEl.classList.add('hidden');
+      return false;
+    }
+
+    const totalWords = countVisibleWords(text, lang);
+    const paceMs = computeSpeechPaceMs(durationMs, totalWords, lookaheadActive);
+    // In speech-paced lookahead mode, disable burst catch-up so words appear
+    // evenly across the spoken sentence instead of snapping all at once.
+    queue.setPacing(paceMs, lookaheadActive ? Number.POSITIVE_INFINITY : 10);
+
+    const snapshot = queue.update(text, lang, {
+      mode: isInstant ? 'instant' : 'smooth',
+      isFinal: isInstant,
+    });
+    this.applyWordSnapshot(committedEl, activeEl, snapshot);
+    lineEl.classList.remove('hidden');
+    return snapshot.isRevealing;
+  }
+
+  private renderSimpleLine(
+    committedEl: HTMLSpanElement,
+    activeEl: HTMLSpanElement,
+    text: string,
+  ): void {
+    if (committedEl.textContent !== text) {
+      committedEl.textContent = text;
+    }
+    activeEl.textContent = '';
+  }
+
+  private applyWordSnapshot(
+    committedEl: HTMLSpanElement,
+    activeEl: HTMLSpanElement,
+    snapshot: AdaptiveRevealSnapshot,
+  ): void {
+    // Pin committed prefix DOM node without mutating unless it changed.
+    if (committedEl.textContent !== snapshot.committed) {
+      committedEl.textContent = snapshot.committed;
+    }
+    if (activeEl.textContent !== snapshot.active) {
+      if (!snapshot.active) {
+        activeEl.textContent = '';
+        return;
+      }
+      // Replace only the newly revealed word span so committed text never flashes.
+      const freshSpan = document.createElement('span');
+      freshSpan.className = 'word-active';
+      freshSpan.textContent = snapshot.active;
+      activeEl.textContent = '';
+      activeEl.appendChild(freshSpan);
+    }
+  }
+
+  private updateStreamingCursor(): void {
+    const showCursor =
+      this.isCurrentlyStreaming && (this.settings.showStreamingCursor ?? true);
+    this.streamCursor.classList.toggle('hidden', !showCursor);
+  }
+
+  private startRevealLoop(): void {
+    if (this.revealRafId !== null) {
+      return;
+    }
+    const step = (): void => {
+      this.revealRafId = null;
+      // Call tick() with no arg so it uses the queue's own clock (Date.now()),
+      // avoiding mismatch with requestAnimationFrame's performance.now() timestamp.
+      const nextSource = this.sourceRevealQueue.tick();
+      if (nextSource) {
+        this.applyWordSnapshot(this.sourceCommitted, this.sourceActive, nextSource);
+      }
+      const nextTarget = this.targetRevealQueue.tick();
+      if (nextTarget) {
+        this.applyWordSnapshot(this.targetCommitted, this.targetActive, nextTarget);
+      }
+      if (
+        this.sourceRevealQueue.pendingCount > 0 ||
+        this.targetRevealQueue.pendingCount > 0
+      ) {
+        this.revealRafId = window.requestAnimationFrame(step);
+      }
+    };
+    this.revealRafId = window.requestAnimationFrame(step);
+  }
+
+  private stopRevealLoop(): void {
+    if (this.revealRafId !== null) {
+      window.cancelAnimationFrame(this.revealRafId);
+      this.revealRafId = null;
+    }
   }
 
   private renderSubtitleContent(payload: SubtitlePayload): boolean {
@@ -556,23 +907,30 @@ export class SubtitleOverlay {
     const translated = payload.translatedText.trim();
 
     if (!source && !translated) {
-      this.sourceLine.textContent = '';
-      this.targetLine.textContent = '';
+      this.sourceCommitted.textContent = '';
+      this.sourceActive.textContent = '';
+      this.targetCommitted.textContent = '';
+      this.targetActive.textContent = '';
       this.sourceLine.classList.add('hidden');
       this.targetLine.classList.add('hidden');
       return false;
     }
 
     if (this.settings.dualSub) {
-      this.sourceLine.textContent = source;
-      this.targetLine.textContent = translated;
+      this.renderSimpleLine(this.sourceCommitted, this.sourceActive, source);
+      this.renderSimpleLine(this.targetCommitted, this.targetActive, translated);
       this.sourceLine.classList.toggle('hidden', source.length === 0);
       this.targetLine.classList.toggle('hidden', translated.length === 0);
     } else {
       // Single-line mode prefers translated text, falling back to source text while translating.
-      this.sourceLine.textContent = '';
+      this.sourceCommitted.textContent = '';
+      this.sourceActive.textContent = '';
       this.sourceLine.classList.add('hidden');
-      this.targetLine.textContent = translated || source;
+      this.renderSimpleLine(
+        this.targetCommitted,
+        this.targetActive,
+        translated || source,
+      );
       this.targetLine.classList.remove('hidden');
     }
 
@@ -581,6 +939,11 @@ export class SubtitleOverlay {
 
   public hideSubtitle(): void {
     this.clearHideSubtitleTimer();
+    this.stopRevealLoop();
+    this.sourceRevealQueue.reset();
+    this.targetRevealQueue.reset();
+    this.isCurrentlyStreaming = false;
+    this.updateStreamingCursor();
     this.currentSubtitle = null;
     this.currentUtteranceId = null;
     this.box.dataset.visible = 'false';
@@ -594,12 +957,25 @@ export class SubtitleOverlay {
       message &&
       (message.startsWith('Listening') ||
         message.startsWith('Sending ') ||
-        message.startsWith('Gemini heard no speech'))
+        message.startsWith('Gemini heard no speech') ||
+        message.startsWith('Gemini stream interrupted') ||
+        message.startsWith('Gemini is temporarily overloaded'))
     ) {
       return;
     }
 
     this.clearHideStatusTimer();
+
+    if (status === 'idle' || status === 'starting' || status === 'stopping') {
+      this.lastSequenceId = 0;
+      this.currentUtteranceId = null;
+      this.isCurrentlyStreaming = false;
+      this.streamGuard.reset();
+      this.sourceRevealQueue.reset();
+      this.targetRevealQueue.reset();
+      this.stopRevealLoop();
+      this.updateStreamingCursor();
+    }
 
     if (status === 'idle') {
       this.statusPill.dataset.visible = 'false';

@@ -7,6 +7,7 @@ import {
   type SyncProfile,
   type TranslationProvider,
   type UserSettings,
+  type WordRevealMode,
 } from '../types/messages';
 
 function mergeSettings(raw: Partial<UserSettings> | undefined): UserSettings {
@@ -55,6 +56,9 @@ const toggleKeyBtn = getElement<HTMLButtonElement>('toggle-key-btn');
 const sourceLangInput = getElement<HTMLSelectElement>('source-lang-input');
 const targetLangInput = getElement<HTMLSelectElement>('target-lang-input');
 const syncProfileSelect = getElement<HTMLSelectElement>('sync-profile-select');
+const wordRevealSelect = getElement<HTMLSelectElement>('word-reveal-select');
+const lookaheadDelaySelect = getElement<HTMLSelectElement>('lookahead-delay-select');
+const streamingCursorCheckbox = getElement<HTMLInputElement>('streaming-cursor-checkbox');
 const dualSubCheckbox = getElement<HTMLInputElement>('dual-sub-checkbox');
 
 const fontSizeInput = getElement<HTMLInputElement>('font-size-input');
@@ -205,6 +209,12 @@ function applySettingsToForm(settings: UserSettings): void {
   sourceLangInput.value = settings.sourceLang;
   targetLangInput.value = settings.targetLang;
   syncProfileSelect.value = settings.syncProfile ?? DEFAULT_USER_SETTINGS.syncProfile;
+  wordRevealSelect.value = settings.wordRevealMode ?? DEFAULT_USER_SETTINGS.wordRevealMode;
+  lookaheadDelaySelect.value = String(
+    settings.lookaheadDelayMs ?? DEFAULT_USER_SETTINGS.lookaheadDelayMs,
+  );
+  streamingCursorCheckbox.checked =
+    settings.showStreamingCursor ?? DEFAULT_USER_SETTINGS.showStreamingCursor;
   dualSubCheckbox.checked = settings.dualSub;
 
   const { subtitleStyle } = settings;
@@ -239,12 +249,22 @@ function collectSettingsFromForm(): UserSettings {
       ? (syncProfileSelect.value as SyncProfile)
       : DEFAULT_USER_SETTINGS.syncProfile;
 
+  const wordRevealValue: WordRevealMode =
+    wordRevealSelect.value === 'instant' ? 'instant' : 'smooth';
+  const lookaheadDelayMs = Math.max(
+    0,
+    Math.min(10_000, Number.parseInt(lookaheadDelaySelect.value, 10) || 0),
+  );
+
   return {
     provider: providerValue,
     apiKey: apiKeyInput.value.trim(),
     sourceLang: sourceLangInput.value.trim() || DEFAULT_USER_SETTINGS.sourceLang,
     targetLang: targetLangInput.value.trim() || DEFAULT_USER_SETTINGS.targetLang,
     syncProfile: syncProfileValue,
+    wordRevealMode: wordRevealValue,
+    showStreamingCursor: streamingCursorCheckbox.checked,
+    lookaheadDelayMs,
     dualSub: dualSubCheckbox.checked,
     glossary: cleanedGlossary,
     subtitleStyle: readStyleFromForm(),

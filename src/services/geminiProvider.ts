@@ -7,12 +7,24 @@ import {
 } from '../types/messages';
 import { RollingContextBuffer } from './rollingContext';
 import { SequenceGuard } from './speculativeTranslator';
-import type { AudioChunk, ProviderCallbacks, TranslationAudioProvider } from './types';
+import {
+  DeltaThrottler,
+  SseLineParser,
+  extractPartialSubtitleFields,
+} from './sseParser';
+import type {
+  AudioChunk,
+  ProviderCallbacks,
+  TranslateStreamCallback,
+  TranslateStreamInput,
+  TranslationAudioProvider,
+} from './types';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const CONTEXT_WINDOW_SIZE = 3;
-const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const STREAM_THROTTLE_MS = 20;
 const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 15_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 120_000;
 
@@ -37,6 +49,7 @@ interface GeminiGenerateContentResponse {
     };
   }>;
   error?: {
+    code?: number;
     message?: string;
     details?: GeminiErrorDetail[];
   };
@@ -243,6 +256,9 @@ function describeHttpError(
     const hint = apiMessage ? ` (${apiMessage.slice(0, 120)})` : '';
     return `Gemini quota/rate limit (429). Pausing requests for ${waitSec}s.${hint}`;
   }
+  if (status === 503) {
+    return 'Gemini is temporarily overloaded (503). Waiting for the next utterance...';
+  }
   return apiMessage
     ? `Gemini API error (${status}): ${apiMessage}`
     : `Gemini API request failed with HTTP ${status}.`;
@@ -333,7 +349,8 @@ export class GeminiProvider implements TranslationAudioProvider {
 
     const utteranceId = this.getOrCreateUtteranceId();
     const isInterim = !chunk.isFinal;
-    const throttleMs = SYNC_PROFILE_CONFIG[this.settings.syncProfile].interimThrottleMs;
+    const throttleMs =
+      SYNC_PROFILE_CONFIG[this.settings.syncProfile ?? 'balanced'].interimThrottleMs;
 
     if (isInterim) {
       if (Date.now() - this.lastInterimSentAt < throttleMs) {
@@ -411,6 +428,135 @@ export class GeminiProvider implements TranslationAudioProvider {
     return this.activeUtteranceId;
   }
 
+  async translateStream(
+    input: TranslateStreamInput,
+    signal: AbortSignal,
+    onDelta: TranslateStreamCallback,
+  ): Promise<void> {
+    const settings = this.settings;
+    if (!settings) {
+      return;
+    }
+    const apiKey = settings.apiKey.trim();
+    if (!apiKey) {
+      return;
+    }
+
+    const startedAt = Date.now();
+    const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse`;
+    const systemInstruction = input.isFinal
+      ? [
+          `Translate ${describeLanguage(settings.sourceLang)} subtitle text naturally into ${describeLanguage(settings.targetLang)}.`,
+          input.contextPrompt ? `Context:\n${input.contextPrompt}` : '',
+          `Return ONLY the translated text without quotes or explanations.`,
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : `Quick live draft translation from ${describeLanguage(settings.sourceLang)} to ${describeLanguage(settings.targetLang)}. Return ONLY the translated text.`;
+
+    const response = await this.fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: input.sourceText }] }],
+        generationConfig: { temperature: 0.2 },
+      }),
+      signal,
+    });
+
+    if (!response.ok || !response.body) {
+      return;
+    }
+
+    let accumulated = '';
+    let revision = 0;
+    let ttftMs: number | undefined;
+    const parser = new SseLineParser();
+    const decoder = new TextDecoder('utf-8');
+    const throttler = new DeltaThrottler<string>(STREAM_THROTTLE_MS, (text) => {
+      revision += 1;
+      onDelta({
+        utteranceId: input.utteranceId,
+        sequenceId: input.sequenceId,
+        revision,
+        sourceText: input.sourceText,
+        translatedText: text,
+        isStreaming: true,
+        isFinal: false,
+        ttftMs,
+        totalLatencyMs: Math.max(0, Date.now() - startedAt),
+        timestamp: startedAt,
+      });
+    });
+
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        const events = parser.push(decoder.decode(value, { stream: true }));
+        for (const eventData of events) {
+          const sseEvent = extractGeminiSseEvent(eventData);
+          if (sseEvent.error) {
+            throw new Error(
+              describeHttpError(sseEvent.error.code ?? 503, sseEvent.error.message),
+            );
+          }
+          if (!sseEvent.text) {
+            continue;
+          }
+          if (ttftMs === undefined) {
+            ttftMs = Math.max(0, Date.now() - startedAt);
+          }
+          accumulated += sseEvent.text;
+          throttler.push(accumulated.trim());
+        }
+      }
+
+      const trailing = parser.push(decoder.decode());
+      for (const eventData of [...trailing, ...parser.flush()]) {
+        const sseEvent = extractGeminiSseEvent(eventData);
+        if (sseEvent.text) {
+          if (ttftMs === undefined) {
+            ttftMs = Math.max(0, Date.now() - startedAt);
+          }
+          accumulated += sseEvent.text;
+        }
+      }
+      throttler.flush();
+    } catch (err) {
+      throttler.cancel();
+      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (!signal.aborted && accumulated.trim()) {
+      revision += 1;
+      onDelta({
+        utteranceId: input.utteranceId,
+        sequenceId: input.sequenceId,
+        revision,
+        sourceText: input.sourceText,
+        translatedText: accumulated.trim(),
+        isStreaming: false,
+        isFinal: input.isFinal,
+        ttftMs,
+        totalLatencyMs: Math.max(0, Date.now() - startedAt),
+        timestamp: startedAt,
+      });
+    }
+  }
+
   private async transcribeAndEmit(
     chunk: AudioChunk,
     utteranceId: string,
@@ -446,7 +592,7 @@ export class GeminiProvider implements TranslationAudioProvider {
     const systemInstruction = chunk.isFinal
       ? buildSystemInstruction(settings, this.contextBuffer)
       : buildFastInterimInstruction(settings);
-    const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(this.model)}:generateContent`;
+    const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse`;
 
     const controller = new AbortController();
     if (!chunk.isFinal) {
@@ -521,30 +667,168 @@ export class GeminiProvider implements TranslationAudioProvider {
         return;
       }
 
-      const data = (await response.json()) as GeminiGenerateContentResponse;
-      const parts = data.candidates?.[0]?.content?.parts ?? [];
-      const rawText = parts
-        .filter((part) => part.thought !== true && typeof part.text === 'string')
-        .map((part) => part.text ?? '')
-        .join('');
+      if (!this.sequenceGuard.shouldAccept(sequenceId)) {
+        return;
+      }
 
-      const { parsed, parseFailed } = parseSubtitleJson(rawText);
+      let rawText = '';
+      let revision = 0;
+      let ttftMs: number | undefined;
+      let lastStreamedSource = '';
+      let lastStreamedTranslated = '';
+
+      const emitStreamSnapshot = (src: string, tr: string): void => {
+        if (!callbacks.onStreamChunk || controller.signal.aborted) {
+          return;
+        }
+        if (!src && !tr) {
+          return;
+        }
+        if (src === lastStreamedSource && tr === lastStreamedTranslated) {
+          return;
+        }
+        if (!this.sequenceGuard.shouldAccept(sequenceId)) {
+          return;
+        }
+        lastStreamedSource = src;
+        lastStreamedTranslated = tr;
+        revision += 1;
+        callbacks.onStreamChunk({
+          type: 'SUBTITLE_STREAM_CHUNK',
+          utteranceId,
+          sequenceId,
+          revision,
+          sourceText: src,
+          translatedText: tr,
+          isStreaming: true,
+          isFinal: false,
+          durationMs: chunk.durationMs,
+          ttftMs,
+          totalLatencyMs: Math.max(0, Date.now() - requestStartedAt),
+          timestamp: chunk.timestamp,
+        });
+      };
+
+      const throttler = new DeltaThrottler<{ src: string; tr: string }>(
+        STREAM_THROTTLE_MS,
+        ({ src, tr }) => emitStreamSnapshot(src, tr),
+      );
+
+      if (response.body) {
+        const parser = new SseLineParser();
+        const decoder = new TextDecoder('utf-8');
+        const reader = response.body.getReader();
+        let inlineError: { code?: number; message?: string; details?: GeminiErrorDetail[] } | null =
+          null;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              break;
+            }
+            const events = parser.push(decoder.decode(value, { stream: true }));
+            for (const eventData of events) {
+              const sseEvent = extractGeminiSseEvent(eventData);
+              if (sseEvent.error) {
+                inlineError = sseEvent.error;
+                break;
+              }
+              if (!sseEvent.text) {
+                continue;
+              }
+              if (ttftMs === undefined) {
+                ttftMs = Math.max(0, Date.now() - requestStartedAt);
+              }
+              rawText += sseEvent.text;
+              const partial = extractPartialSubtitleFields(rawText);
+              if (partial.sourceText || partial.translatedText) {
+                throttler.push({
+                  src: partial.sourceText,
+                  tr: partial.translatedText,
+                });
+              }
+            }
+            if (inlineError) {
+              break;
+            }
+          }
+
+          if (!inlineError) {
+            const remaining = parser.push(decoder.decode());
+            for (const eventData of [...remaining, ...parser.flush()]) {
+              const sseEvent = extractGeminiSseEvent(eventData);
+              if (sseEvent.error) {
+                inlineError = sseEvent.error;
+                break;
+              }
+              if (sseEvent.text) {
+                if (ttftMs === undefined) {
+                  ttftMs = Math.max(0, Date.now() - requestStartedAt);
+                }
+                rawText += sseEvent.text;
+              }
+            }
+            throttler.flush();
+          }
+        } finally {
+          throttler.cancel();
+          reader.releaseLock();
+        }
+
+        if (inlineError) {
+          const code = inlineError.code ?? 503;
+          let cooldownMs: number | undefined;
+          if (code === 429) {
+            cooldownMs = parseRetryDelayMs(null, inlineError.details);
+            this.cooldownUntil = Date.now() + cooldownMs;
+          }
+          const message = describeHttpError(code, inlineError.message, cooldownMs);
+          if (code === 503) {
+            callbacks.onStatus('capturing', message);
+          } else {
+            this.hasReportedError = true;
+            callbacks.onStatus('error', undefined, message);
+          }
+          return;
+        }
+      } else {
+        // Fallback for mock fetch implementations without ReadableStream body.
+        const data = (await response.json()) as GeminiGenerateContentResponse;
+        const parts = data.candidates?.[0]?.content?.parts ?? [];
+        rawText = parts
+          .filter((part) => part.thought !== true && typeof part.text === 'string')
+          .map((part) => part.text ?? '')
+          .join('');
+        ttftMs = Math.max(0, Date.now() - requestStartedAt);
+      }
+
+      const parsedResult = parseSubtitleJson(rawText);
+      let parsed = parsedResult.parsed;
       if (!parsed) {
-        if (parseFailed) {
-          this.hasReportedError = true;
-          const preview = rawText.trim().slice(0, 100);
-          callbacks.onStatus(
-            'error',
-            undefined,
-            `Unexpected Gemini response format: ${preview || '(empty)'}`,
-          );
+        if (parsedResult.parseFailed) {
+          // Recover any valid partial text emitted before the stream truncated.
+          const recovered = extractPartialSubtitleFields(rawText);
+          if (recovered.sourceText.trim() || recovered.translatedText.trim()) {
+            parsed = {
+              sourceText: recovered.sourceText.trim(),
+              translatedText: recovered.translatedText.trim(),
+            };
+          } else {
+            // Treat malformed/truncated mid-stream chunks (e.g. `{"sourceText": 503`)
+            // as transient hiccups instead of blocking live captions with an error.
+            callbacks.onStatus(
+              'capturing',
+              'Gemini stream interrupted — waiting for next utterance...',
+            );
+            return;
+          }
         } else {
           callbacks.onStatus(
             'capturing',
             `Gemini heard no speech in last clip (${(chunk.durationMs / 1000).toFixed(1)}s).`,
           );
+          return;
         }
-        return;
       }
 
       if (!this.sequenceGuard.accept(sequenceId)) {
@@ -556,12 +840,32 @@ export class GeminiProvider implements TranslationAudioProvider {
       }
       callbacks.onStatus('capturing', `Connected to Gemini (${this.model}).`);
 
-      const latencyMs = Math.max(0, Date.now() - requestStartedAt);
+      const totalLatencyMs = Math.max(0, Date.now() - requestStartedAt);
+      revision += 1;
+
+      if (callbacks.onStreamChunk) {
+        callbacks.onStreamChunk({
+          type: 'SUBTITLE_STREAM_CHUNK',
+          utteranceId,
+          sequenceId,
+          revision,
+          sourceText: parsed.sourceText,
+          translatedText: parsed.translatedText,
+          isStreaming: false,
+          isFinal: chunk.isFinal,
+          durationMs: chunk.durationMs,
+          ttftMs: ttftMs ?? totalLatencyMs,
+          totalLatencyMs,
+          timestamp: chunk.timestamp,
+        });
+      }
+
       const payload: SubtitlePayload = {
         id: utteranceId,
         utteranceId,
         sequenceId,
-        latencyMs,
+        durationMs: chunk.durationMs,
+        latencyMs: totalLatencyMs,
         sourceText: parsed.sourceText,
         translatedText: parsed.translatedText,
         timestamp: chunk.timestamp,
@@ -605,5 +909,25 @@ export class GeminiProvider implements TranslationAudioProvider {
       }
       this.abortControllers.delete(controller);
     }
+  }
+}
+
+function extractGeminiSseEvent(jsonData: string): {
+  text: string;
+  error?: { code?: number; message?: string; details?: GeminiErrorDetail[] };
+} {
+  try {
+    const parsed = JSON.parse(jsonData) as GeminiGenerateContentResponse;
+    if (parsed.error) {
+      return { text: '', error: parsed.error };
+    }
+    const parts = parsed.candidates?.[0]?.content?.parts ?? [];
+    const text = parts
+      .filter((part) => part.thought !== true && typeof part.text === 'string')
+      .map((part) => part.text ?? '')
+      .join('');
+    return { text };
+  } catch {
+    return { text: '' };
   }
 }

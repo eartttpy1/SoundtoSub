@@ -1,6 +1,7 @@
 import {
   DEFAULT_USER_SETTINGS,
   SETTINGS_STORAGE_KEY,
+  SUBTITLE_STREAM_PORT_NAME,
   isExtensionMessage,
   type CaptureStatus,
   type MessageResponse,
@@ -45,6 +46,8 @@ function getElement<T extends HTMLElement>(id: string): T {
 
 const statusBadge = getElement<HTMLSpanElement>('status-badge');
 const statusBadgeText = getElement<HTMLSpanElement>('status-badge-text');
+const ttftPill = getElement<HTMLSpanElement>('ttft-pill');
+const latencyPill = getElement<HTMLSpanElement>('latency-pill');
 const statusMessageEl = getElement<HTMLParagraphElement>('status-message');
 const apiKeyWarning = getElement<HTMLDivElement>('api-key-warning');
 const startBtn = getElement<HTMLButtonElement>('start-btn');
@@ -78,6 +81,24 @@ function statusLabel(status: CaptureStatus): string {
   }
 }
 
+function renderLatency(latencyMs?: number, ttftMs?: number): void {
+  if (typeof ttftMs === 'number' && Number.isFinite(ttftMs) && ttftMs >= 0) {
+    ttftPill.textContent = `TTFT: ~${Math.round(ttftMs)}ms`;
+    ttftPill.classList.remove('hidden');
+  } else if (ttftMs === undefined && latencyMs === undefined) {
+    ttftPill.textContent = '';
+    ttftPill.classList.add('hidden');
+  }
+
+  if (typeof latencyMs === 'number' && Number.isFinite(latencyMs) && latencyMs >= 0) {
+    latencyPill.textContent = `~${Math.round(latencyMs)}ms`;
+    latencyPill.classList.remove('hidden');
+  } else if (latencyMs === undefined && ttftMs === undefined) {
+    latencyPill.textContent = '';
+    latencyPill.classList.add('hidden');
+  }
+}
+
 function renderStatus(
   status: CaptureStatus,
   message?: string,
@@ -85,6 +106,9 @@ function renderStatus(
 ): void {
   statusBadge.dataset.status = status;
   statusBadgeText.textContent = statusLabel(status);
+  if (status === 'idle' || status === 'stopping') {
+    renderLatency(undefined, undefined);
+  }
 
   const text = status === 'error' ? error || message || 'Unknown error' : message || '';
   if (text) {
@@ -105,7 +129,12 @@ function renderStatus(
 function renderSettings(settings: UserSettings): void {
   currentSettings = settings;
   dualSubToggle.checked = settings.dualSub;
-  providerMetaEl.textContent = `${settings.provider.toUpperCase()} · ${settings.sourceLang.toUpperCase()} → ${settings.targetLang.toUpperCase()}`;
+  const profileLabel = (settings.syncProfile ?? 'balanced').toUpperCase();
+  const delaySec =
+    settings.lookaheadDelayMs > 0
+      ? ` · SYNC +${Math.round(settings.lookaheadDelayMs / 1000)}s`
+      : '';
+  providerMetaEl.textContent = `${settings.provider.toUpperCase()} · ${settings.sourceLang.toUpperCase()} → ${settings.targetLang.toUpperCase()} · ${profileLabel}${delaySec}`;
 
   const needsApiKey =
     settings.provider !== 'custom' && settings.apiKey.trim().length === 0;
@@ -328,7 +357,7 @@ openOptionsBtn.addEventListener('click', openOptions);
 warningOptionsBtn.addEventListener('click', openOptions);
 footerOptionsBtn.addEventListener('click', openOptions);
 
-chrome.runtime.onMessage.addListener((rawMessage: unknown) => {
+function handleRuntimeMessage(rawMessage: unknown): boolean {
   if (!isExtensionMessage(rawMessage)) {
     return false;
   }
@@ -336,9 +365,31 @@ chrome.runtime.onMessage.addListener((rawMessage: unknown) => {
     renderStatus(rawMessage.status, rawMessage.message, rawMessage.error);
   } else if (rawMessage.type === 'SETTINGS_UPDATED') {
     renderSettings(mergeSettings(rawMessage.settings));
+  } else if (rawMessage.type === 'SUBTITLE_STREAM_CHUNK') {
+    renderLatency(rawMessage.totalLatencyMs, rawMessage.ttftMs);
+  } else if (
+    rawMessage.type === 'SUBTITLE_INTERIM' ||
+    rawMessage.type === 'SUBTITLE_FINAL'
+  ) {
+    const latency =
+      rawMessage.totalLatencyMs ??
+      rawMessage.latencyMs ??
+      rawMessage.payload.latencyMs;
+    renderLatency(latency, rawMessage.ttftMs);
   }
   return false;
-});
+}
+
+try {
+  const popupPort = chrome.runtime.connect({ name: SUBTITLE_STREAM_PORT_NAME });
+  popupPort.onMessage.addListener((msg: unknown) => {
+    handleRuntimeMessage(msg);
+  });
+} catch {
+  // Fallback to runtime.onMessage only.
+}
+
+chrome.runtime.onMessage.addListener(handleRuntimeMessage);
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local') {

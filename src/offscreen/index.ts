@@ -17,11 +17,13 @@ import {
 } from '../services/providerFactory';
 import type { ProviderCallbacks, TranslationAudioProvider } from '../services/types';
 import {
+  SUBTITLE_STREAM_PORT_NAME,
   SYNC_PROFILE_CONFIG,
   isExtensionMessage,
   type CaptureStatus,
   type ExtensionMessage,
   type SubtitlePayload,
+  type SubtitleStreamChunkMessage,
   type SyncProfile,
   type UserSettings,
 } from '../types/messages';
@@ -38,12 +40,15 @@ interface ChromeTabMediaStreamConstraints {
   video: false;
 }
 
+const MAX_LOOKAHEAD_DELAY_SECONDS = 10;
+
 interface CapturePipelineState {
   tabId: number;
   settings: UserSettings;
   mediaStream: MediaStream;
   audioContext: AudioContext;
   sourceNode: MediaStreamAudioSourceNode;
+  playbackDelayNode: DelayNode;
   workletNode: AudioWorkletNode | null;
   silentGainNode: GainNode | null;
   vad: VoiceActivityDetector;
@@ -56,17 +61,79 @@ interface CapturePipelineState {
   hasEmittedSegment: boolean;
 }
 
+function clampDelaySeconds(delayMs: number | undefined): number {
+  if (typeof delayMs !== 'number' || !Number.isFinite(delayMs) || delayMs <= 0) {
+    return 0;
+  }
+  return Math.min(MAX_LOOKAHEAD_DELAY_SECONDS, delayMs / 1000);
+}
+
 let pipeline: CapturePipelineState | null = null;
 let sessionCounter = 0;
 let emitSequenceCounter = 0;
+let streamPort: chrome.runtime.Port | null = null;
 
-function vadOptionsForProfile(syncProfile: SyncProfile): VadOptions {
+function ensureStreamPort(): chrome.runtime.Port | null {
+  if (streamPort) {
+    return streamPort;
+  }
+  try {
+    const port = chrome.runtime.connect({ name: SUBTITLE_STREAM_PORT_NAME });
+    streamPort = port;
+    port.onDisconnect.addListener(() => {
+      if (streamPort === port) {
+        streamPort = null;
+      }
+    });
+    return port;
+  } catch {
+    return null;
+  }
+}
+
+function sendStreamMessage(message: ExtensionMessage): void {
+  const port = ensureStreamPort();
+  if (port) {
+    try {
+      port.postMessage(message);
+      return;
+    } catch {
+      streamPort = null;
+    }
+  }
+  safeSendRuntime(message);
+}
+
+function vadOptionsForProfile(
+  syncProfile: SyncProfile,
+  supportsStreaming: boolean,
+): VadOptions {
   const cfg = SYNC_PROFILE_CONFIG[syncProfile] ?? SYNC_PROFILE_CONFIG.balanced;
+  if (supportsStreaming) {
+    return {
+      sampleRate: TARGET_SAMPLE_RATE,
+      silenceFrames: Math.max(2, Math.round(cfg.endpointingMs / PCM_CHUNK_DURATION_MS)),
+      maxUtteranceMs: cfg.maxUtteranceMs,
+      interimIntervalMs: cfg.interimThrottleMs,
+      minSpeechFrames: 2,
+    };
+  }
+
+  // REST generateContent providers (e.g. Gemini Free Tier ~15 RPM) must disable
+  // sub-second interim polling to avoid instant HTTP 429 quota exhaustion.
+  const restMaxUtteranceMs =
+    syncProfile === 'ultra-fast'
+      ? 5000
+      : syncProfile === 'accurate'
+        ? 8000
+        : 6500;
+
   return {
     sampleRate: TARGET_SAMPLE_RATE,
-    silenceFrames: Math.max(2, Math.round(cfg.endpointingMs / PCM_CHUNK_DURATION_MS)),
-    maxUtteranceMs: cfg.maxUtteranceMs,
-    interimIntervalMs: cfg.interimThrottleMs,
+    silenceFrames: Math.max(4, Math.round(cfg.endpointingMs / PCM_CHUNK_DURATION_MS)),
+    maxUtteranceMs: restMaxUtteranceMs,
+    interimIntervalMs: 0,
+    minSpeechFrames: 4,
   };
 }
 
@@ -93,10 +160,14 @@ function emitStatus(
   });
 }
 
+function emitStreamChunk(chunk: SubtitleStreamChunkMessage): void {
+  sendStreamMessage(chunk);
+}
+
 function emitInterim(payload: SubtitlePayload): void {
   const sequenceId = payload.sequenceId ?? ++emitSequenceCounter;
   const utteranceId = payload.utteranceId ?? payload.id;
-  safeSendRuntime({
+  sendStreamMessage({
     type: 'SUBTITLE_INTERIM',
     sequenceId,
     utteranceId,
@@ -114,7 +185,7 @@ function emitInterim(payload: SubtitlePayload): void {
 function emitFinal(payload: SubtitlePayload): void {
   const sequenceId = payload.sequenceId ?? ++emitSequenceCounter;
   const utteranceId = payload.utteranceId ?? payload.id;
-  safeSendRuntime({
+  sendStreamMessage({
     type: 'SUBTITLE_FINAL',
     sequenceId,
     utteranceId,
@@ -142,6 +213,11 @@ function createProviderCallbacks(
     onFinal: (payload) => {
       if (pipeline?.sessionId === sessionId) {
         emitFinal(payload);
+      }
+    },
+    onStreamChunk: (chunk) => {
+      if (pipeline?.sessionId === sessionId) {
+        emitStreamChunk(chunk);
       }
     },
     onStatus: (status, message, error) => {
@@ -216,6 +292,7 @@ async function teardownPipeline(): Promise<void> {
     if (active.silentGainNode) {
       active.silentGainNode.disconnect();
     }
+    active.playbackDelayNode.disconnect();
     active.sourceNode.disconnect();
 
     for (const track of active.mediaStream.getTracks()) {
@@ -249,12 +326,20 @@ async function initAudioPipeline(
 
   const sourceNode = audioContext.createMediaStreamSource(mediaStream);
 
-  // CRITICAL: Always route captured tab audio back to speakers so the tab is NOT muted.
-  sourceNode.connect(audioContext.destination);
+  // CRITICAL: Route tab audio back to speakers so the tab is NOT muted.
+  // Insert a DelayNode so Lookahead Delay Mode delays speaker playback while
+  // the AI AudioWorklet path below stays at 0 ms (hearing dialogue ahead of you).
+  const playbackDelayNode = audioContext.createDelay(MAX_LOOKAHEAD_DELAY_SECONDS);
+  const initialDelaySec = clampDelaySeconds(settings.lookaheadDelayMs);
+  playbackDelayNode.delayTime.setValueAtTime(initialDelaySec, audioContext.currentTime);
+  sourceNode.connect(playbackDelayNode);
+  playbackDelayNode.connect(audioContext.destination);
 
-  const vad = new VoiceActivityDetector(vadOptionsForProfile(settings.syncProfile));
-  const silenceGate = new SilenceKeepAliveGate();
   const provider = createTranslationProvider(settings);
+  const vad = new VoiceActivityDetector(
+    vadOptionsForProfile(settings.syncProfile, Boolean(provider.sendStreamFrame)),
+  );
+  const silenceGate = new SilenceKeepAliveGate();
 
   const state: CapturePipelineState = {
     tabId,
@@ -262,6 +347,7 @@ async function initAudioPipeline(
     mediaStream,
     audioContext,
     sourceNode,
+    playbackDelayNode,
     workletNode: null,
     silentGainNode: null,
     vad,
@@ -383,7 +469,14 @@ async function handleSettingsUpdated(nextSettings: UserSettings): Promise<void> 
 
   const prevSettings = active.settings;
   active.settings = nextSettings;
-  active.vad.updateOptions(vadOptionsForProfile(nextSettings.syncProfile));
+  const nextDelaySec = clampDelaySeconds(nextSettings.lookaheadDelayMs);
+  active.playbackDelayNode.delayTime.setValueAtTime(
+    nextDelaySec,
+    active.audioContext.currentTime,
+  );
+  active.vad.updateOptions(
+    vadOptionsForProfile(nextSettings.syncProfile, Boolean(active.provider.sendStreamFrame)),
+  );
 
   if (!requiresProviderReconnect(prevSettings, nextSettings)) {
     active.provider.updateSettings(nextSettings);
@@ -393,6 +486,9 @@ async function handleSettingsUpdated(nextSettings: UserSettings): Promise<void> 
   const previousProvider = active.provider;
   const nextProvider = createTranslationProvider(nextSettings);
   active.provider = nextProvider;
+  active.vad.updateOptions(
+    vadOptionsForProfile(nextSettings.syncProfile, Boolean(nextProvider.sendStreamFrame)),
+  );
   active.vad.reset();
 
   await previousProvider.disconnect().catch(() => undefined);

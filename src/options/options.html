@@ -95,6 +95,33 @@
             </select>
           </div>
 
+          <div class="field top-gap">
+            <label for="word-reveal-select">Word Reveal Mode / โหมดทยอยแสดงคำ</label>
+            <select id="word-reveal-select">
+              <option value="smooth">Smooth Word-by-Word / ทยอยขึ้นทีละคำแบบลื่นไหล</option>
+              <option value="instant">Instant / แสดงทันทีที่ได้รับ token</option>
+            </select>
+          </div>
+
+          <div class="field top-gap">
+            <label for="lookahead-delay-select">Lookahead Sync Delay / หน่วงภาพและเสียงให้ซับตรงปาก</label>
+            <select id="lookahead-delay-select">
+              <option value="0">Off / ปิด (เล่นปกติ)</option>
+              <option value="2000">2 seconds / หน่วง 2 วิ (เน็ตเร็ว)</option>
+              <option value="3000">3 seconds / หน่วง 3 วิ (แนะนำ — ตรงปากเป๊ะ!)</option>
+              <option value="4000">4 seconds / หน่วง 4 วิ (เน็ตช้า / ประโยคยาว)</option>
+              <option value="5000">5 seconds / หน่วง 5 วิ (สูงสุด)</option>
+            </select>
+          </div>
+
+          <label class="checkbox-row top-gap" for="streaming-cursor-checkbox">
+            <input id="streaming-cursor-checkbox" type="checkbox" />
+            <span>
+              <strong>Show Streaming Cursor / แสดงจุดกะพริบท้ายซับ</strong>
+              <small class="help-inline">แสดงจุดกะพริบเบาๆ ระหว่างที่โมเดลกำลังพ่นคำแปล</small>
+            </span>
+          </label>
+
           <label class="checkbox-row top-gap" for="dual-sub-checkbox">
             <input id="dual-sub-checkbox" type="checkbox" />
             <span>

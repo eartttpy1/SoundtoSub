@@ -8,9 +8,12 @@ import {
   type StatusUpdateMessage,
   type UserSettings,
 } from '../types/messages';
+import { WindowFullscreenManager } from './windowFullscreen';
 
 const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen/offscreen.html';
 const STATUS_STORAGE_KEY = 'captureStatus';
+const ACTIVE_TAB_SESSION_KEY = 'activeCaptureTabId';
+const ACTIVE_WINDOW_SESSION_KEY = 'activeCaptureWindowId';
 
 interface StoredCaptureStatus {
   status: CaptureStatus;
@@ -20,8 +23,104 @@ interface StoredCaptureStatus {
 }
 
 let activeTabId: number | null = null;
+let activeWindowId: number | null = null;
 let currentStatus: CaptureStatus = 'idle';
 let creatingOffscreen: Promise<void> | null = null;
+
+const windowFullscreenManager = new WindowFullscreenManager();
+
+async function saveActiveCaptureTarget(
+  tabId: number | null,
+  windowId: number | null,
+): Promise<void> {
+  activeTabId = tabId;
+  activeWindowId = windowId;
+  try {
+    if (tabId === null && windowId === null) {
+      await chrome.storage.session.remove([
+        ACTIVE_TAB_SESSION_KEY,
+        ACTIVE_WINDOW_SESSION_KEY,
+      ]);
+      return;
+    }
+    const items: Record<string, number> = {};
+    if (typeof tabId === 'number') {
+      items[ACTIVE_TAB_SESSION_KEY] = tabId;
+    }
+    if (typeof windowId === 'number') {
+      items[ACTIVE_WINDOW_SESSION_KEY] = windowId;
+    }
+    await chrome.storage.session.set(items);
+  } catch {
+    // Ignore transient session storage errors.
+  }
+}
+
+async function getActiveCaptureTarget(): Promise<{
+  tabId: number | null;
+  windowId: number | null;
+}> {
+  if (typeof activeTabId === 'number') {
+    return { tabId: activeTabId, windowId: activeWindowId };
+  }
+  try {
+    const stored = await chrome.storage.session.get([
+      ACTIVE_TAB_SESSION_KEY,
+      ACTIVE_WINDOW_SESSION_KEY,
+    ]);
+    const tabId =
+      typeof stored[ACTIVE_TAB_SESSION_KEY] === 'number'
+        ? stored[ACTIVE_TAB_SESSION_KEY]
+        : null;
+    const windowId =
+      typeof stored[ACTIVE_WINDOW_SESSION_KEY] === 'number'
+        ? stored[ACTIVE_WINDOW_SESSION_KEY]
+        : null;
+    activeTabId = tabId;
+    activeWindowId = windowId;
+    return { tabId, windowId };
+  } catch {
+    return { tabId: null, windowId: null };
+  }
+}
+
+async function resolveWindowIdForTab(
+  tabId: number,
+  fallbackWindowId?: number,
+): Promise<number | null> {
+  if (typeof fallbackWindowId === 'number') {
+    return fallbackWindowId;
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return typeof tab.windowId === 'number' ? tab.windowId : null;
+  } catch {
+    const target = await getActiveCaptureTarget();
+    return target.tabId === tabId ? target.windowId : null;
+  }
+}
+
+async function handleCapturedTabFullscreen(
+  tabId: number,
+  isFullscreen: boolean,
+  knownWindowId?: number,
+): Promise<void> {
+  const target = await getActiveCaptureTarget();
+  if (target.tabId !== tabId) {
+    return;
+  }
+
+  const windowId = await resolveWindowIdForTab(tabId, knownWindowId ?? target.windowId ?? undefined);
+  if (typeof windowId !== 'number') {
+    return;
+  }
+
+  if (target.windowId !== windowId) {
+    await saveActiveCaptureTarget(tabId, windowId);
+  }
+
+  await windowFullscreenManager.handleFullscreenChange(windowId, isFullscreen);
+}
 
 async function hasOffscreenDocument(): Promise<boolean> {
   const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
@@ -182,10 +281,12 @@ async function handleStartCapture(
 
     if (activeTabId !== null || (await hasOffscreenDocument())) {
       await closeOffscreenDocument();
-      activeTabId = null;
+      await windowFullscreenManager.restoreAllSavedWindows().catch(() => undefined);
+      await saveActiveCaptureTarget(null, null);
     }
 
-    activeTabId = targetTabId;
+    const targetWindowId = await resolveWindowIdForTab(targetTabId);
+    await saveActiveCaptureTarget(targetTabId, targetWindowId);
     await broadcastStatus('starting', { tabId: targetTabId });
 
     const streamId = await getMediaStreamId(targetTabId);
@@ -210,24 +311,33 @@ async function handleStartCapture(
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
     await closeOffscreenDocument().catch(() => undefined);
+    await windowFullscreenManager.restoreAllSavedWindows().catch(() => undefined);
     const failedTabId = targetTabId ?? activeTabId ?? undefined;
-    activeTabId = null;
+    await saveActiveCaptureTarget(null, null);
     await broadcastStatus('error', { tabId: failedTabId, error: errorMessage });
     return { ok: false, error: errorMessage };
   }
 }
 
 async function handleStopCapture(): Promise<MessageResponse<{ status: CaptureStatus }>> {
-  const previousTabId = activeTabId;
+  const previousTarget = await getActiveCaptureTarget();
+  const previousTabId = previousTarget.tabId;
   try {
     await broadcastStatus('stopping', { tabId: previousTabId ?? undefined });
     await closeOffscreenDocument();
-    activeTabId = null;
+    if (typeof previousTarget.windowId === 'number') {
+      await windowFullscreenManager
+        .restoreWindow(previousTarget.windowId)
+        .catch(() => undefined);
+    }
+    await windowFullscreenManager.restoreAllSavedWindows().catch(() => undefined);
+    await saveActiveCaptureTarget(null, null);
     await broadcastStatus('idle', { tabId: previousTabId ?? undefined });
     return { ok: true, data: { status: currentStatus } };
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
-    activeTabId = null;
+    await windowFullscreenManager.restoreAllSavedWindows().catch(() => undefined);
+    await saveActiveCaptureTarget(null, null);
     await broadcastStatus('error', {
       tabId: previousTabId ?? undefined,
       error: errorMessage,
@@ -236,7 +346,7 @@ async function handleStopCapture(): Promise<MessageResponse<{ status: CaptureSta
   }
 }
 
-chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
   if (!isExtensionMessage(rawMessage)) {
     return false;
   }
@@ -309,6 +419,18 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
       return false;
     }
 
+    case 'VIDEO_FULLSCREEN_CHANGED': {
+      const tabId = sender.tab?.id;
+      if (typeof tabId === 'number') {
+        void handleCapturedTabFullscreen(
+          tabId,
+          rawMessage.payload.isFullscreen,
+          sender.tab?.windowId,
+        );
+      }
+      return false;
+    }
+
     default: {
       const _exhaustive: never = rawMessage;
       return Boolean(_exhaustive) && false;
@@ -316,8 +438,17 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === activeTabId) {
-    void handleStopCapture();
+chrome.tabCapture.onStatusChanged.addListener((info) => {
+  if (typeof info.tabId !== 'number' || typeof info.fullscreen !== 'boolean') {
+    return;
   }
+  void handleCapturedTabFullscreen(info.tabId, info.fullscreen);
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void getActiveCaptureTarget().then((target) => {
+    if (tabId === target.tabId) {
+      void handleStopCapture();
+    }
+  });
 });

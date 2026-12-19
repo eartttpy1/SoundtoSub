@@ -4,6 +4,7 @@ import {
   type GlossaryEntry,
   type SettingsUpdatedMessage,
   type SubtitleStyle,
+  type SyncProfile,
   type TranslationProvider,
   type UserSettings,
 } from '../types/messages';
@@ -51,8 +52,9 @@ const form = getElement<HTMLFormElement>('settings-form');
 const providerSelect = getElement<HTMLSelectElement>('provider-select');
 const apiKeyInput = getElement<HTMLInputElement>('api-key-input');
 const toggleKeyBtn = getElement<HTMLButtonElement>('toggle-key-btn');
-const sourceLangInput = getElement<HTMLInputElement>('source-lang-input');
-const targetLangInput = getElement<HTMLInputElement>('target-lang-input');
+const sourceLangInput = getElement<HTMLSelectElement>('source-lang-input');
+const targetLangInput = getElement<HTMLSelectElement>('target-lang-input');
+const syncProfileSelect = getElement<HTMLSelectElement>('sync-profile-select');
 const dualSubCheckbox = getElement<HTMLInputElement>('dual-sub-checkbox');
 
 const fontSizeInput = getElement<HTMLInputElement>('font-size-input');
@@ -70,6 +72,17 @@ const offsetValue = getElement<HTMLSpanElement>('offset-value');
 const previewAnchor = getElement<HTMLDivElement>('preview-anchor');
 const previewBox = getElement<HTMLDivElement>('preview-box');
 const previewSource = getElement<HTMLDivElement>('preview-source');
+const previewTarget = getElement<HTMLDivElement>('preview-target');
+
+const PREVIEW_SAMPLES: Record<string, string> = {
+  ja: '大丈夫、僕 最強だから。',
+  th: 'ไม่เป็นไร เพราะฉันแข็งแกร่งที่สุดยังไงล่ะ',
+  en: "Don't worry, I'm the strongest.",
+  hi: 'चिंता मत करो, मैं सबसे ताकतवर हूँ।',
+  zh: '别担心，因为我是最强的。',
+  ko: '걱정 마, 내가 최강이니까.',
+  auto: 'Hello! / नमस्ते! / こんにちは！',
+};
 
 const addGlossaryBtn = getElement<HTMLButtonElement>('add-glossary-btn');
 const glossaryList = getElement<HTMLDivElement>('glossary-list');
@@ -134,6 +147,10 @@ function updatePreview(): void {
     style.backgroundColor,
     style.backgroundOpacity,
   );
+  previewSource.textContent =
+    PREVIEW_SAMPLES[sourceLangInput.value] ?? PREVIEW_SAMPLES.ja;
+  previewTarget.textContent =
+    PREVIEW_SAMPLES[targetLangInput.value] ?? PREVIEW_SAMPLES.th;
   previewSource.classList.toggle('hidden', !dualSubCheckbox.checked);
 }
 
@@ -187,6 +204,7 @@ function applySettingsToForm(settings: UserSettings): void {
   apiKeyInput.value = settings.apiKey;
   sourceLangInput.value = settings.sourceLang;
   targetLangInput.value = settings.targetLang;
+  syncProfileSelect.value = settings.syncProfile ?? DEFAULT_USER_SETTINGS.syncProfile;
   dualSubCheckbox.checked = settings.dualSub;
 
   const { subtitleStyle } = settings;
@@ -214,11 +232,19 @@ function collectSettingsFromForm(): UserSettings {
     }))
     .filter((entry) => entry.source.length > 0 && entry.target.length > 0);
 
+  const syncProfileValue =
+    syncProfileSelect.value === 'ultra-fast' ||
+    syncProfileSelect.value === 'balanced' ||
+    syncProfileSelect.value === 'accurate'
+      ? (syncProfileSelect.value as SyncProfile)
+      : DEFAULT_USER_SETTINGS.syncProfile;
+
   return {
     provider: providerValue,
     apiKey: apiKeyInput.value.trim(),
     sourceLang: sourceLangInput.value.trim() || DEFAULT_USER_SETTINGS.sourceLang,
     targetLang: targetLangInput.value.trim() || DEFAULT_USER_SETTINGS.targetLang,
+    syncProfile: syncProfileValue,
     dualSub: dualSubCheckbox.checked,
     glossary: cleanedGlossary,
     subtitleStyle: readStyleFromForm(),
@@ -281,6 +307,8 @@ resetBtn.addEventListener('click', () => {
 });
 
 [
+  sourceLangInput,
+  targetLangInput,
   dualSubCheckbox,
   fontSizeInput,
   textColorInput,

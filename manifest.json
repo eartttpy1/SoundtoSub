@@ -15,7 +15,11 @@
   "options_page": "src/options/options.html",
   "content_scripts": [
     {
-      "matches": ["*://*.bilibili.com/*", "*://*.youtube.com/*"],
+      "matches": [
+        "*://*.bilibili.com/*",
+        "*://*.bilibili.tv/*",
+        "*://*.youtube.com/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }

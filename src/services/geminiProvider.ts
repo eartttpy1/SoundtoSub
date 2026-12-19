@@ -1,28 +1,44 @@
 import { arrayBufferToBase64, encodePcm16ToWav } from '../audio/wav';
-import type { GlossaryEntry, SubtitlePayload, UserSettings } from '../types/messages';
+import {
+  SYNC_PROFILE_CONFIG,
+  type GlossaryEntry,
+  type SubtitlePayload,
+  type UserSettings,
+} from '../types/messages';
 import { RollingContextBuffer } from './rollingContext';
+import { SequenceGuard } from './speculativeTranslator';
 import type { AudioChunk, ProviderCallbacks, TranslationAudioProvider } from './types';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const CONTEXT_WINDOW_SIZE = 3;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 15_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 120_000;
 
 interface ParsedSubtitleResponse {
   sourceText: string;
   translatedText: string;
 }
 
+interface GeminiResponsePart {
+  text?: string;
+  thought?: boolean;
+}
+
+interface GeminiErrorDetail {
+  retryDelay?: string;
+}
+
 interface GeminiGenerateContentResponse {
   candidates?: Array<{
     content?: {
-      parts?: Array<{
-        text?: string;
-      }>;
+      parts?: GeminiResponsePart[];
     };
   }>;
   error?: {
     message?: string;
+    details?: GeminiErrorDetail[];
   };
 }
 
@@ -42,18 +58,62 @@ function normalizeGlossary(glossary: readonly GlossaryEntry[]): GlossaryEntry[] 
     .filter((entry) => entry.source.length > 0 && entry.target.length > 0);
 }
 
+const LANGUAGE_NAMES: Record<string, string> = {
+  ja: 'Japanese',
+  th: 'Thai',
+  en: 'English',
+  hi: 'Hindi',
+  zh: 'Chinese',
+  ko: 'Korean',
+  auto: 'the spoken language',
+};
+
+function describeLanguage(code: string): string {
+  const normalized = code.trim().toLowerCase();
+  const name = LANGUAGE_NAMES[normalized];
+  if (!name) {
+    return `"${code}"`;
+  }
+  return normalized === 'auto' ? name : `${name} (${normalized})`;
+}
+
+function buildFastInterimInstruction(settings: UserSettings): string {
+  const sourceDesc = describeLanguage(settings.sourceLang);
+  const targetDesc = describeLanguage(settings.targetLang);
+  return [
+    `Fast live subtitle draft: transcribe ${sourceDesc} audio and translate concisely into ${targetDesc}.`,
+    `Return ONLY JSON: {"sourceText":"...","translatedText":"..."}. If no speech, return {"sourceText":"","translatedText":""}.`,
+  ].join(' ');
+}
+
 function buildSystemInstruction(
   settings: UserSettings,
   contextBuffer: RollingContextBuffer,
 ): string {
+  const isAutoDetect = settings.sourceLang.trim().toLowerCase() === 'auto';
+  const sourceLabel = isAutoDetect
+    ? 'SRC'
+    : settings.sourceLang.trim().toUpperCase() || 'SRC';
+  const targetLabel = settings.targetLang.trim().toUpperCase() || 'TGT';
+  const sourceDesc = describeLanguage(settings.sourceLang);
+  const targetDesc = describeLanguage(settings.targetLang);
+
   const lines: string[] = [
     `You are a real-time speech transcription and translation engine.`,
-    `Listen to the provided audio clip in language "${settings.sourceLang}" and transcribe what is actually spoken, then translate it naturally into language "${settings.targetLang}".`,
-    `Use natural, concise subtitle phrasing suitable for watching video/anime/streams.`,
+    isAutoDetect
+      ? `Listen to the provided audio clip, automatically detect the spoken language, transcribe what is actually spoken in its native script, then translate it naturally into ${targetDesc}.`
+      : `Listen to the provided audio clip in ${sourceDesc} and transcribe what is actually spoken, then translate it naturally into ${targetDesc}.`,
+    `Use natural, concise subtitle phrasing suitable for watching video/anime/movies/streams.`,
     `Respond ONLY with a valid JSON object matching this exact schema: {"sourceText":"...","translatedText":"..."}.`,
     `If the audio contains only silence, music, sound effects, or unintelligible noise with no spoken dialogue, return {"sourceText":"","translatedText":""}.`,
     `Do not invent dialogue, do not add explanations, and do not wrap output in markdown fences.`,
   ];
+
+  if (settings.sourceLang.trim().toLowerCase() === 'hi') {
+    lines.push(
+      `For Hindi speech, transcribe spoken words accurately in Devanagari script (keeping common embedded English terms natural if spoken) before translating into ${targetDesc}.`,
+    );
+  }
 
   const glossary = normalizeGlossary(settings.glossary);
   if (glossary.length > 0) {
@@ -64,7 +124,7 @@ function buildSystemInstruction(
     }
   }
 
-  const recentContext = contextBuffer.formatForPrompt();
+  const recentContext = contextBuffer.formatForPrompt(sourceLabel, targetLabel);
   if (recentContext.length > 0) {
     lines.push('');
     lines.push('Recent conversation context (for continuity, pronouns, and tone only — do NOT re-output these lines):');
@@ -76,39 +136,97 @@ function buildSystemInstruction(
 
 function extractJsonText(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.startsWith('```')) {
-    const withoutStart = trimmed.replace(/^```(?:json)?\s*/i, '');
-    return withoutStart.replace(/\s*```$/, '').trim();
+  const unfenced = trimmed.startsWith('```')
+    ? trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim()
+    : trimmed;
+
+  if (unfenced.startsWith('{') && unfenced.endsWith('}')) {
+    return unfenced;
   }
-  return trimmed;
+
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return unfenced.slice(firstBrace, lastBrace + 1);
+  }
+  return unfenced;
 }
 
-function parseSubtitleJson(rawText: string): ParsedSubtitleResponse | null {
+function parseSubtitleJson(rawText: string): {
+  parsed: ParsedSubtitleResponse | null;
+  parseFailed: boolean;
+} {
   const cleaned = extractJsonText(rawText);
   if (!cleaned) {
-    return null;
+    return { parsed: null, parseFailed: false };
   }
 
   try {
     const parsed: unknown = JSON.parse(cleaned);
     if (typeof parsed !== 'object' || parsed === null) {
-      return null;
+      return { parsed: null, parseFailed: true };
     }
     const record = parsed as Record<string, unknown>;
-    const sourceText = typeof record.sourceText === 'string' ? record.sourceText.trim() : '';
-    const translatedText =
-      typeof record.translatedText === 'string' ? record.translatedText.trim() : '';
+    const rawSource =
+      typeof record.sourceText === 'string'
+        ? record.sourceText
+        : typeof record.source === 'string'
+          ? record.source
+          : '';
+    const rawTranslated =
+      typeof record.translatedText === 'string'
+        ? record.translatedText
+        : typeof record.translated === 'string'
+          ? record.translated
+          : typeof record.translation === 'string'
+            ? record.translation
+            : '';
+
+    const sourceText = rawSource.trim();
+    const translatedText = rawTranslated.trim();
 
     if (!sourceText && !translatedText) {
-      return null;
+      return { parsed: null, parseFailed: false };
     }
-    return { sourceText, translatedText };
+    return { parsed: { sourceText, translatedText }, parseFailed: false };
   } catch {
-    return null;
+    return { parsed: null, parseFailed: true };
   }
 }
 
-function describeHttpError(status: number, apiMessage?: string): string {
+function parseRetryDelayMs(
+  retryAfterHeader: string | null,
+  details?: GeminiErrorDetail[],
+): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader.trim());
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.ceil(seconds * 1000));
+    }
+  }
+
+  if (Array.isArray(details)) {
+    for (const detail of details) {
+      if (typeof detail?.retryDelay === 'string') {
+        const match = /^(\d+(?:\.\d+)?)s$/i.exec(detail.retryDelay.trim());
+        if (match) {
+          const ms = Math.ceil(Number(match[1]) * 1000);
+          if (ms > 0) {
+            return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, ms);
+          }
+        }
+      }
+    }
+  }
+
+  return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+}
+
+function describeHttpError(
+  status: number,
+  apiMessage?: string,
+  cooldownMs?: number,
+): string {
   const lowerMessage = apiMessage?.toLowerCase() ?? '';
   if (
     status === 401 ||
@@ -121,7 +239,9 @@ function describeHttpError(status: number, apiMessage?: string): string {
     return `Gemini request error (400): ${apiMessage}`;
   }
   if (status === 429) {
-    return 'Gemini quota or rate limit reached (429). Please wait or check your quota.';
+    const waitSec = cooldownMs ? Math.ceil(cooldownMs / 1000) : 15;
+    const hint = apiMessage ? ` (${apiMessage.slice(0, 120)})` : '';
+    return `Gemini quota/rate limit (429). Pausing requests for ${waitSec}s.${hint}`;
   }
   return apiMessage
     ? `Gemini API error (${status}): ${apiMessage}`
@@ -140,18 +260,22 @@ export class GeminiProvider implements TranslationAudioProvider {
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly contextBuffer: RollingContextBuffer;
+  private readonly sequenceGuard = new SequenceGuard();
 
   private settings: UserSettings | null = null;
   private callbacks: ProviderCallbacks | null = null;
   private connected = false;
 
   private activeUtteranceId: string | null = null;
+  private activeInterimController: AbortController | null = null;
+  private lastInterimSentAt = 0;
   private utteranceCounter = 0;
   private requestQueue: Promise<void> = Promise.resolve();
   private abortControllers = new Set<AbortController>();
   private latestInterimGeneration = 0;
   private disconnected = false;
   private hasReportedError = false;
+  private cooldownUntil = 0;
 
   constructor(options?: GeminiProviderOptions) {
     this.model = options?.model ?? DEFAULT_GEMINI_MODEL;
@@ -167,6 +291,9 @@ export class GeminiProvider implements TranslationAudioProvider {
     this.callbacks = callbacks;
     this.disconnected = false;
     this.hasReportedError = false;
+    this.cooldownUntil = 0;
+    this.lastInterimSentAt = 0;
+    this.sequenceGuard.reset();
 
     const apiKey = settings.apiKey.trim();
     if (!apiKey) {
@@ -200,11 +327,34 @@ export class GeminiProvider implements TranslationAudioProvider {
       return;
     }
 
+    if (Date.now() < this.cooldownUntil) {
+      return;
+    }
+
     const utteranceId = this.getOrCreateUtteranceId();
     const isInterim = !chunk.isFinal;
+    const throttleMs = SYNC_PROFILE_CONFIG[this.settings.syncProfile].interimThrottleMs;
+
+    if (isInterim) {
+      if (Date.now() - this.lastInterimSentAt < throttleMs) {
+        return;
+      }
+      this.lastInterimSentAt = Date.now();
+      // Abort any superseded in-flight interim request immediately.
+      if (this.activeInterimController) {
+        this.activeInterimController.abort();
+        this.activeInterimController = null;
+      }
+    }
+
+    const sequenceId = this.sequenceGuard.nextSequenceId();
     const interimGeneration = isInterim ? ++this.latestInterimGeneration : 0;
 
     if (chunk.isFinal) {
+      if (this.activeInterimController) {
+        this.activeInterimController.abort();
+        this.activeInterimController = null;
+      }
       // Finalized utterance supersedes any queued interim for the same utterance.
       this.latestInterimGeneration += 1;
       this.activeUtteranceId = null;
@@ -217,8 +367,13 @@ export class GeminiProvider implements TranslationAudioProvider {
       if (isInterim && interimGeneration !== this.latestInterimGeneration) {
         return;
       }
-      await this.transcribeAndEmit(chunk, utteranceId);
+      await this.transcribeAndEmit(chunk, utteranceId, sequenceId);
     };
+
+    if (isInterim) {
+      void task();
+      return;
+    }
 
     this.requestQueue = this.requestQueue.then(task, task);
     return this.requestQueue;
@@ -233,6 +388,11 @@ export class GeminiProvider implements TranslationAudioProvider {
     this.connected = false;
     this.activeUtteranceId = null;
 
+    if (this.activeInterimController) {
+      this.activeInterimController.abort();
+      this.activeInterimController = null;
+    }
+
     for (const controller of this.abortControllers) {
       controller.abort();
     }
@@ -240,6 +400,7 @@ export class GeminiProvider implements TranslationAudioProvider {
 
     await this.requestQueue.catch(() => undefined);
     this.contextBuffer.clear();
+    this.sequenceGuard.reset();
   }
 
   private getOrCreateUtteranceId(): string {
@@ -253,12 +414,15 @@ export class GeminiProvider implements TranslationAudioProvider {
   private async transcribeAndEmit(
     chunk: AudioChunk,
     utteranceId: string,
+    sequenceId: number,
   ): Promise<void> {
     const settings = this.settings;
     const callbacks = this.callbacks;
     if (!settings || !callbacks) {
       return;
     }
+
+    const requestStartedAt = Date.now();
 
     const apiKey = settings.apiKey.trim();
     if (!apiKey) {
@@ -273,12 +437,21 @@ export class GeminiProvider implements TranslationAudioProvider {
       return;
     }
 
+    if (Date.now() < this.cooldownUntil) {
+      return;
+    }
+
     const wavBuffer = encodePcm16ToWav(chunk.samples, chunk.sampleRate);
     const audioBase64 = arrayBufferToBase64(wavBuffer);
-    const systemInstruction = buildSystemInstruction(settings, this.contextBuffer);
+    const systemInstruction = chunk.isFinal
+      ? buildSystemInstruction(settings, this.contextBuffer)
+      : buildFastInterimInstruction(settings);
     const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(this.model)}:generateContent`;
 
     const controller = new AbortController();
+    if (!chunk.isFinal) {
+      this.activeInterimController = controller;
+    }
     let timedOut = false;
     const timeoutId = globalThis.setTimeout(() => {
       timedOut = true;
@@ -325,36 +498,70 @@ export class GeminiProvider implements TranslationAudioProvider {
 
       if (!response.ok) {
         let apiMessage: string | undefined;
+        let errorDetails: GeminiErrorDetail[] | undefined;
         try {
           const errorBody = (await response.json()) as GeminiGenerateContentResponse;
           apiMessage = errorBody.error?.message;
+          errorDetails = errorBody.error?.details;
         } catch {
           apiMessage = undefined;
+          errorDetails = undefined;
         }
-        const message = describeHttpError(response.status, apiMessage);
+        let cooldownMs: number | undefined;
+        if (response.status === 429) {
+          cooldownMs = parseRetryDelayMs(
+            response.headers.get('Retry-After'),
+            errorDetails,
+          );
+          this.cooldownUntil = Date.now() + cooldownMs;
+        }
+        const message = describeHttpError(response.status, apiMessage, cooldownMs);
         this.hasReportedError = true;
         callbacks.onStatus('error', undefined, message);
         return;
       }
 
       const data = (await response.json()) as GeminiGenerateContentResponse;
-      const rawText =
-        data.candidates?.[0]?.content?.parts
-          ?.map((part) => part.text ?? '')
-          .join('') ?? '';
+      const parts = data.candidates?.[0]?.content?.parts ?? [];
+      const rawText = parts
+        .filter((part) => part.thought !== true && typeof part.text === 'string')
+        .map((part) => part.text ?? '')
+        .join('');
 
-      const parsed = parseSubtitleJson(rawText);
+      const { parsed, parseFailed } = parseSubtitleJson(rawText);
       if (!parsed) {
+        if (parseFailed) {
+          this.hasReportedError = true;
+          const preview = rawText.trim().slice(0, 100);
+          callbacks.onStatus(
+            'error',
+            undefined,
+            `Unexpected Gemini response format: ${preview || '(empty)'}`,
+          );
+        } else {
+          callbacks.onStatus(
+            'capturing',
+            `Gemini heard no speech in last clip (${(chunk.durationMs / 1000).toFixed(1)}s).`,
+          );
+        }
+        return;
+      }
+
+      if (!this.sequenceGuard.accept(sequenceId)) {
         return;
       }
 
       if (this.hasReportedError) {
         this.hasReportedError = false;
-        callbacks.onStatus('capturing', `Connected to Gemini (${this.model}).`);
       }
+      callbacks.onStatus('capturing', `Connected to Gemini (${this.model}).`);
 
+      const latencyMs = Math.max(0, Date.now() - requestStartedAt);
       const payload: SubtitlePayload = {
         id: utteranceId,
+        utteranceId,
+        sequenceId,
+        latencyMs,
         sourceText: parsed.sourceText,
         translatedText: parsed.translatedText,
         timestamp: chunk.timestamp,
@@ -393,6 +600,9 @@ export class GeminiProvider implements TranslationAudioProvider {
       callbacks.onStatus('error', undefined, message);
     } finally {
       globalThis.clearTimeout(timeoutId);
+      if (this.activeInterimController === controller) {
+        this.activeInterimController = null;
+      }
       this.abortControllers.delete(controller);
     }
   }

@@ -7,7 +7,7 @@ import {
 } from '../types/messages';
 
 const HOST_ELEMENT_ID = 'livesub-jp-th-host';
-const FINAL_AUTO_HIDE_MS = 6500;
+const AUTO_CLEAR_MS = 4500;
 const STATUS_AUTO_HIDE_MS = 4000;
 const VIEWPORT_MARGIN_PX = 8;
 
@@ -15,20 +15,49 @@ interface DocumentWithWebkitFullscreen extends Document {
   webkitFullscreenElement?: Element | null;
 }
 
+interface PopoverCapableElement {
+  popover?: string | null;
+  showPopover?: () => void;
+  hidePopover?: () => void;
+}
+
+const NON_CONTAINER_FULLSCREEN_TAGS = new Set([
+  'VIDEO',
+  'IFRAME',
+  'CANVAS',
+  'IMG',
+  'EMBED',
+  'OBJECT',
+  'AUDIO',
+]);
+
 const OVERLAY_STYLES = `
   :host {
     all: initial;
     position: fixed !important;
     inset: 0 !important;
-    width: 100vw !important;
-    height: 100vh !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+    overflow: visible !important;
     pointer-events: none !important;
     z-index: 2147483647 !important;
-    font-family: 'Noto Sans Thai', 'Noto Sans JP', 'Sarabun', 'Hiragino Sans',
-      'Yu Gothic', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: 'Noto Sans Thai', 'Noto Sans Devanagari', 'Nirmala UI',
+      'Noto Sans JP', 'Sarabun', 'Hiragino Sans', 'Yu Gothic', system-ui,
+      -apple-system, BlinkMacSystemFont, sans-serif;
     box-sizing: border-box;
     user-select: none;
     -webkit-font-smoothing: antialiased;
+  }
+
+  :host::backdrop {
+    background: transparent !important;
+    pointer-events: none !important;
   }
 
   .layer {
@@ -108,13 +137,16 @@ const OVERLAY_STYLES = `
   }
 
   .subtitle-box {
-    pointer-events: auto;
+    pointer-events: none;
     cursor: grab;
     touch-action: none;
     display: flex;
     flex-direction: column;
     align-items: center;
+    justify-content: center;
     gap: 0.2em;
+    min-width: 160px;
+    min-height: 2.6em;
     padding: 0.42em 0.85em;
     border-radius: 10px;
     text-align: center;
@@ -122,7 +154,7 @@ const OVERLAY_STYLES = `
     overflow-wrap: anywhere;
     box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
     border: 1px solid rgba(255, 255, 255, 0.08);
-    transition: opacity 160ms ease, border-color 160ms ease, transform 120ms ease;
+    transition: opacity 220ms ease, border-color 180ms ease;
     opacity: 0;
     visibility: hidden;
     text-shadow:
@@ -132,6 +164,7 @@ const OVERLAY_STYLES = `
 
   .subtitle-box[data-visible="true"] {
     visibility: visible;
+    pointer-events: auto;
   }
 
   .subtitle-box[data-state="final"][data-visible="true"] {
@@ -154,6 +187,7 @@ const OVERLAY_STYLES = `
     font-size: 0.76em;
     font-weight: 400;
     line-height: 1.35;
+    min-height: 1.35em;
     opacity: 0.92;
   }
 
@@ -161,6 +195,7 @@ const OVERLAY_STYLES = `
     font-size: 1em;
     font-weight: 600;
     line-height: 1.38;
+    min-height: 1.38em;
   }
 
   .subtitle-box[data-state="interim"] .sub-source,
@@ -225,8 +260,12 @@ export class SubtitleOverlay {
 
   private settings: UserSettings;
   private currentSubtitle: SubtitlePayload | null = null;
+  private currentUtteranceId: string | null = null;
+  private lastSequenceId = 0;
   private hideSubtitleTimer: number | null = null;
   private hideStatusTimer: number | null = null;
+  private layoutRafId: number | null = null;
+  private popoverActive = false;
 
   private offsetX = 0;
   private offsetY = 0;
@@ -238,6 +277,7 @@ export class SubtitleOverlay {
   private dragOriginOffsetY = 0;
 
   private readonly onFullscreenChangeBound: () => void;
+  private readonly onNavigationBound: () => void;
   private readonly onResizeBound: () => void;
   private readonly onPointerDownBound: (event: PointerEvent) => void;
   private readonly onPointerMoveBound: (event: PointerEvent) => void;
@@ -295,6 +335,12 @@ export class SubtitleOverlay {
     this.onFullscreenChangeBound = () => {
       this.syncMountParent();
       this.applyAnchorTransform();
+      // Chrome finishes updating fullscreen element geometry on the next animation frame.
+      this.scheduleLayoutSync();
+    };
+    this.onNavigationBound = () => {
+      this.syncMountParent();
+      this.scheduleLayoutSync();
     };
     this.onResizeBound = () => {
       this.applyAnchorTransform();
@@ -313,25 +359,97 @@ export class SubtitleOverlay {
     this.applySettings(this.settings);
   }
 
-  private getMountParent(): Element | null {
+  private getFullscreenElement(): Element | null {
     const doc = document as DocumentWithWebkitFullscreen;
-    const fullscreenEl = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
-    return fullscreenEl ?? document.body ?? document.documentElement;
+    return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+  }
+
+  private isNonContainerFullscreen(el: Element | null): boolean {
+    if (!el) {
+      return false;
+    }
+    return NON_CONTAINER_FULLSCREEN_TAGS.has(el.tagName.toUpperCase());
+  }
+
+  private hideTopLayerPopover(): void {
+    if (!this.popoverActive) {
+      return;
+    }
+    const popoverHost = this.host as unknown as PopoverCapableElement;
+    try {
+      if (typeof popoverHost.hidePopover === 'function') {
+        popoverHost.hidePopover();
+      }
+    } catch {
+      // Ignore if popover is not open or unsupported.
+    }
+    this.host.removeAttribute('popover');
+    this.popoverActive = false;
+  }
+
+  private promoteTopLayerPopover(): void {
+    const popoverHost = this.host as unknown as PopoverCapableElement;
+    if (typeof popoverHost.showPopover !== 'function') {
+      return;
+    }
+    try {
+      if (this.popoverActive && typeof popoverHost.hidePopover === 'function') {
+        popoverHost.hidePopover();
+      }
+      this.host.setAttribute('popover', 'manual');
+      popoverHost.showPopover();
+      this.popoverActive = true;
+    } catch {
+      this.host.removeAttribute('popover');
+      this.popoverActive = false;
+    }
+  }
+
+  private scheduleLayoutSync(): void {
+    if (this.layoutRafId !== null) {
+      window.cancelAnimationFrame(this.layoutRafId);
+    }
+    this.layoutRafId = window.requestAnimationFrame(() => {
+      this.layoutRafId = null;
+      this.syncMountParent();
+      this.applyAnchorTransform();
+    });
   }
 
   private syncMountParent(): void {
-    const target = this.getMountParent();
-    if (!target) {
+    const fsEl = this.getFullscreenElement();
+    const fallbackRoot = document.body ?? document.documentElement;
+
+    if (fsEl && !this.isNonContainerFullscreen(fsEl)) {
+      this.hideTopLayerPopover();
+      if (this.host.parentElement !== fsEl || !this.host.isConnected) {
+        fsEl.appendChild(this.host);
+      }
       return;
     }
-    if (this.host.parentElement !== target) {
-      target.appendChild(this.host);
+
+    if (!fallbackRoot) {
+      return;
+    }
+
+    if (this.host.parentElement !== fallbackRoot || !this.host.isConnected) {
+      fallbackRoot.appendChild(this.host);
+    }
+
+    // When a site calls video.requestFullscreen() directly, children inside <video>
+    // are hidden by the browser. Promote the host via top-layer Popover API instead.
+    if (fsEl && this.isNonContainerFullscreen(fsEl)) {
+      this.promoteTopLayerPopover();
+    } else {
+      this.hideTopLayerPopover();
     }
   }
 
   private attachEvents(): void {
     document.addEventListener('fullscreenchange', this.onFullscreenChangeBound);
     document.addEventListener('webkitfullscreenchange', this.onFullscreenChangeBound);
+    document.addEventListener('yt-navigate-finish', this.onNavigationBound);
+    window.addEventListener('popstate', this.onNavigationBound);
     window.addEventListener('resize', this.onResizeBound);
 
     this.box.addEventListener('pointerdown', this.onPointerDownBound);
@@ -344,8 +462,15 @@ export class SubtitleOverlay {
   public destroy(): void {
     this.clearHideSubtitleTimer();
     this.clearHideStatusTimer();
+    if (this.layoutRafId !== null) {
+      window.cancelAnimationFrame(this.layoutRafId);
+      this.layoutRafId = null;
+    }
+    this.hideTopLayerPopover();
     document.removeEventListener('fullscreenchange', this.onFullscreenChangeBound);
     document.removeEventListener('webkitfullscreenchange', this.onFullscreenChangeBound);
+    document.removeEventListener('yt-navigate-finish', this.onNavigationBound);
+    window.removeEventListener('popstate', this.onNavigationBound);
     window.removeEventListener('resize', this.onResizeBound);
 
     this.box.removeEventListener('pointerdown', this.onPointerDownBound);
@@ -387,7 +512,22 @@ export class SubtitleOverlay {
   }
 
   public showSubtitle(payload: SubtitlePayload): void {
+    // Out-of-order guard: drop stale translations carrying an older sequenceId.
+    if (
+      typeof payload.sequenceId === 'number' &&
+      payload.sequenceId < this.lastSequenceId
+    ) {
+      return;
+    }
+    if (typeof payload.sequenceId === 'number') {
+      this.lastSequenceId = payload.sequenceId;
+    }
+
+    const incomingUtteranceId = payload.utteranceId ?? payload.id;
+    const isSameUtterance = this.currentUtteranceId === incomingUtteranceId;
+
     this.syncMountParent();
+    this.currentUtteranceId = incomingUtteranceId;
     this.currentSubtitle = payload;
 
     const hasContent = this.renderSubtitleContent(payload);
@@ -398,14 +538,17 @@ export class SubtitleOverlay {
 
     this.box.dataset.state = payload.isFinal ? 'final' : 'interim';
     this.box.dataset.visible = 'true';
-    this.applyAnchorTransform();
+    this.box.dataset.utteranceId = incomingUtteranceId;
 
-    this.clearHideSubtitleTimer();
-    if (payload.isFinal) {
-      this.hideSubtitleTimer = window.setTimeout(() => {
-        this.hideSubtitle();
-      }, FINAL_AUTO_HIDE_MS);
+    if (!isSameUtterance || this.box.getBoundingClientRect().width === 0) {
+      this.applyAnchorTransform();
     }
+
+    // Auto-clear after 4.5s without any new speech update so stale captions fade out smoothly.
+    this.clearHideSubtitleTimer();
+    this.hideSubtitleTimer = window.setTimeout(() => {
+      this.hideSubtitle();
+    }, AUTO_CLEAR_MS);
   }
 
   private renderSubtitleContent(payload: SubtitlePayload): boolean {
@@ -439,11 +582,23 @@ export class SubtitleOverlay {
   public hideSubtitle(): void {
     this.clearHideSubtitleTimer();
     this.currentSubtitle = null;
+    this.currentUtteranceId = null;
     this.box.dataset.visible = 'false';
   }
 
   public showStatus(status: CaptureStatus, message?: string, error?: string): void {
     this.syncMountParent();
+
+    if (
+      status === 'capturing' &&
+      message &&
+      (message.startsWith('Listening') ||
+        message.startsWith('Sending ') ||
+        message.startsWith('Gemini heard no speech'))
+    ) {
+      return;
+    }
+
     this.clearHideStatusTimer();
 
     if (status === 'idle') {
@@ -534,9 +689,8 @@ export class SubtitleOverlay {
   }
 
   private getViewportBounds(): { width: number; height: number } {
-    const doc = document as DocumentWithWebkitFullscreen;
-    const fsEl = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
-    if (fsEl) {
+    const fsEl = this.getFullscreenElement();
+    if (fsEl && !this.isNonContainerFullscreen(fsEl)) {
       const rect = fsEl.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         return { width: rect.width, height: rect.height };

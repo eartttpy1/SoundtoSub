@@ -4,8 +4,13 @@ import {
   isExtensionMessage,
   type SubtitlePayload,
   type UserSettings,
+  type VideoFullscreenChangedMessage,
 } from '../types/messages';
 import { SubtitleOverlay, mergeUserSettings } from './overlay';
+
+interface DocumentWithWebkitFullscreen extends Document {
+  webkitFullscreenElement?: Element | null;
+}
 
 const HISTORY_STORAGE_KEY = 'subtitleHistory';
 const MAX_HISTORY_ENTRIES = 500;
@@ -76,6 +81,31 @@ function bootstrap(): void {
     overlay.applySettings(settings);
   });
 
+  let lastFullscreenState: boolean | null = null;
+  const notifyFullscreenChange = (): void => {
+    const doc = document as DocumentWithWebkitFullscreen;
+    const isFullscreen = Boolean(doc.fullscreenElement ?? doc.webkitFullscreenElement);
+    if (lastFullscreenState === isFullscreen) {
+      return;
+    }
+    lastFullscreenState = isFullscreen;
+
+    const message: VideoFullscreenChangedMessage = {
+      type: 'VIDEO_FULLSCREEN_CHANGED',
+      target: 'background',
+      payload: { isFullscreen },
+    };
+
+    try {
+      void chrome.runtime.sendMessage(message).catch(() => undefined);
+    } catch {
+      // Ignore if extension runtime context was invalidated after reload.
+    }
+  };
+
+  document.addEventListener('fullscreenchange', notifyFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', notifyFullscreenChange);
+
   chrome.runtime.onMessage.addListener((rawMessage: unknown) => {
     if (!isExtensionMessage(rawMessage)) {
       return false;
@@ -83,13 +113,28 @@ function bootstrap(): void {
 
     switch (rawMessage.type) {
       case 'SUBTITLE_INTERIM':
-        overlay.showSubtitle(rawMessage.payload);
+        overlay.showSubtitle({
+          ...rawMessage.payload,
+          sequenceId: rawMessage.sequenceId,
+          utteranceId: rawMessage.utteranceId,
+          isFinal: false,
+          latencyMs: rawMessage.latencyMs ?? rawMessage.payload.latencyMs,
+        });
         return false;
 
-      case 'SUBTITLE_FINAL':
-        overlay.showSubtitle(rawMessage.payload);
-        appendSubtitleHistory(rawMessage.payload);
+      case 'SUBTITLE_FINAL': {
+        const enriched: SubtitlePayload = {
+          ...rawMessage.payload,
+          id: rawMessage.utteranceId || rawMessage.payload.id,
+          sequenceId: rawMessage.sequenceId,
+          utteranceId: rawMessage.utteranceId,
+          isFinal: true,
+          latencyMs: rawMessage.latencyMs ?? rawMessage.payload.latencyMs,
+        };
+        overlay.showSubtitle(enriched);
+        appendSubtitleHistory(enriched);
         return false;
+      }
 
       case 'STATUS_UPDATE':
         overlay.showStatus(rawMessage.status, rawMessage.message, rawMessage.error);

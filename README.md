@@ -1,8 +1,8 @@
 # LiveSub JP-TH
 
-Open-source, 100% client-side **BYOK (Bring Your Own Key)** Chrome Extension (Manifest V3) for real-time **Japanese to Thai (JP -> TH)** live subtitles on YouTube and Bilibili.
+Open-source, 100% client-side **BYOK (Bring Your Own Key)** Chrome Extension (Manifest V3) for real-time **Japanese to Thai (JP -> TH)** live subtitles on YouTube and Bilibili (`bilibili.com` / `bilibili.tv`).
 
-ส่วนขยาย Chrome แบบโอเพนซอร์ส (Manifest V3) สำหรับสร้างคำบรรยายสดและแปลภาษา **ญี่ปุ่นเป็นไทย (JP -> TH)** แบบเรียลไทม์บน YouTube และ Bilibili โดยทำงานฝั่งผู้ใช้ 100% ด้วยระบบ **BYOK (ใช้ API Key ของตัวเอง)** ไม่ต้องมีเซิร์ฟเวอร์กลาง
+ส่วนขยาย Chrome แบบโอเพนซอร์ส (Manifest V3) สำหรับสร้างคำบรรยายสดและแปลภาษา **ญี่ปุ่นเป็นไทย (JP -> TH)** แบบเรียลไทม์บน YouTube และ Bilibili (`bilibili.com` / `bilibili.tv`) โดยทำงานฝั่งผู้ใช้ 100% ด้วยระบบ **BYOK (ใช้ API Key ของตัวเอง)** ไม่ต้องมีเซิร์ฟเวอร์กลาง
 
 ---
 

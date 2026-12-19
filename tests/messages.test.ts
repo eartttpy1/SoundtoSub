@@ -75,6 +75,11 @@ describe('isExtensionMessage', () => {
       target: 'offscreen',
       settings: DEFAULT_USER_SETTINGS,
     },
+    {
+      type: 'VIDEO_FULLSCREEN_CHANGED',
+      target: 'background',
+      payload: { isFullscreen: true },
+    },
   ];
 
   it.each(validMessages)('accepts valid $type message', (msg) => {
@@ -90,6 +95,7 @@ describe('isExtensionMessage', () => {
       'SUBTITLE_FINAL',
       'STATUS_UPDATE',
       'SETTINGS_UPDATED',
+      'VIDEO_FULLSCREEN_CHANGED',
     ] as const;
 
     for (const type of validTypes) {

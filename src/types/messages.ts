@@ -22,6 +22,32 @@ export interface SubtitleStyle {
   bottomOffset: number;
 }
 
+export type SyncProfile = 'ultra-fast' | 'balanced' | 'accurate';
+
+export interface SyncProfileConfig {
+  endpointingMs: number;
+  interimThrottleMs: number;
+  maxUtteranceMs: number;
+}
+
+export const SYNC_PROFILE_CONFIG: Record<SyncProfile, SyncProfileConfig> = {
+  'ultra-fast': {
+    endpointingMs: 300,
+    interimThrottleMs: 200,
+    maxUtteranceMs: 5000,
+  },
+  balanced: {
+    endpointingMs: 500,
+    interimThrottleMs: 300,
+    maxUtteranceMs: 5000,
+  },
+  accurate: {
+    endpointingMs: 800,
+    interimThrottleMs: 400,
+    maxUtteranceMs: 5000,
+  },
+};
+
 export interface UserSettings {
   provider: TranslationProvider;
   /** Stored strictly in chrome.storage.local only (BYOK). Never hardcode keys. */
@@ -29,6 +55,7 @@ export interface UserSettings {
   sourceLang: string;
   targetLang: string;
   dualSub: boolean;
+  syncProfile: SyncProfile;
   glossary: GlossaryEntry[];
   subtitleStyle: SubtitleStyle;
 }
@@ -41,6 +68,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   sourceLang: 'ja',
   targetLang: 'th',
   dualSub: true,
+  syncProfile: 'balanced',
   glossary: [],
   subtitleStyle: {
     fontSize: 24,
@@ -60,6 +88,9 @@ export interface SubtitlePayload {
   translatedText: string;
   timestamp: number;
   isFinal: boolean;
+  sequenceId?: number;
+  utteranceId?: string;
+  latencyMs?: number;
 }
 
 export interface StartCaptureMessage {
@@ -85,12 +116,20 @@ export interface InitAudioMessage {
 export interface SubtitleInterimMessage {
   type: 'SUBTITLE_INTERIM';
   target?: 'background' | 'content';
+  sequenceId: number;
+  utteranceId: string;
+  isFinal: false;
+  latencyMs?: number;
   payload: SubtitlePayload;
 }
 
 export interface SubtitleFinalMessage {
   type: 'SUBTITLE_FINAL';
   target?: 'background' | 'content';
+  sequenceId: number;
+  utteranceId: string;
+  isFinal: true;
+  latencyMs?: number;
   payload: SubtitlePayload;
 }
 
@@ -109,6 +148,14 @@ export interface SettingsUpdatedMessage {
   settings: UserSettings;
 }
 
+export interface VideoFullscreenChangedMessage {
+  type: 'VIDEO_FULLSCREEN_CHANGED';
+  target?: 'background';
+  payload: {
+    isFullscreen: boolean;
+  };
+}
+
 export type ExtensionMessage =
   | StartCaptureMessage
   | StopCaptureMessage
@@ -116,7 +163,8 @@ export type ExtensionMessage =
   | SubtitleInterimMessage
   | SubtitleFinalMessage
   | StatusUpdateMessage
-  | SettingsUpdatedMessage;
+  | SettingsUpdatedMessage
+  | VideoFullscreenChangedMessage;
 
 export interface MessageResponse<T = undefined> {
   ok: boolean;
@@ -136,6 +184,7 @@ export function isExtensionMessage(value: unknown): value is ExtensionMessage {
     type === 'SUBTITLE_INTERIM' ||
     type === 'SUBTITLE_FINAL' ||
     type === 'STATUS_UPDATE' ||
-    type === 'SETTINGS_UPDATED'
+    type === 'SETTINGS_UPDATED' ||
+    type === 'VIDEO_FULLSCREEN_CHANGED'
   );
 }

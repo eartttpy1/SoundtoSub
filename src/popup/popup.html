@@ -45,10 +45,13 @@
       <section class="card status-card" aria-live="polite">
         <div class="status-row">
           <span class="section-label">Status</span>
-          <span id="status-badge" class="badge" data-status="idle">
-            <span class="badge-dot" aria-hidden="true"></span>
-            <span id="status-badge-text">Idle</span>
-          </span>
+          <div class="status-pills">
+            <span id="latency-pill" class="latency-pill hidden" title="Latest STT → Translation latency"></span>
+            <span id="status-badge" class="badge" data-status="idle">
+              <span class="badge-dot" aria-hidden="true"></span>
+              <span id="status-badge-text">Idle</span>
+            </span>
+          </div>
         </div>
         <p id="status-message" class="status-message hidden"></p>
         <div id="api-key-warning" class="warning-banner hidden">
@@ -72,7 +75,7 @@
         <label class="toggle-row" for="dual-sub-toggle">
           <div>
             <div class="toggle-title">Dual Subtitles</div>
-            <div class="toggle-desc">Show source + translated (JP + TH)</div>
+            <div class="toggle-desc">Show source + translated (Dual Sub)</div>
           </div>
           <span class="switch">
             <input id="dual-sub-toggle" type="checkbox" />

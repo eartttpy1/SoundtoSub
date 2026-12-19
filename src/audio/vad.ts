@@ -1,4 +1,8 @@
-import { TARGET_SAMPLE_RATE } from './constants';
+import {
+  MAX_UTTERANCE_MS,
+  SILENCE_KEEPALIVE_AFTER_MS,
+  TARGET_SAMPLE_RATE,
+} from './constants';
 
 export interface VadOptions {
   /** Sample rate of incoming frames in Hz (default 16000). */
@@ -27,13 +31,90 @@ export interface VadSegment {
 
 const DEFAULT_VAD_OPTIONS: Required<VadOptions> = {
   sampleRate: TARGET_SAMPLE_RATE,
-  energyThreshold: 0.015,
-  silenceFrames: 18,
-  minSpeechFrames: 4,
-  maxUtteranceMs: 12000,
-  interimIntervalMs: 2500,
-  preRollFrames: 5,
+  energyThreshold: 0.008,
+  silenceFrames: 5, // 5 × 100 ms = 500 ms (balanced default)
+  minSpeechFrames: 2, // 200 ms minimum speech
+  maxUtteranceMs: MAX_UTTERANCE_MS, // 5,000 ms hard soft-finalize cap
+  interimIntervalMs: 300,
+  preRollFrames: 2, // 200 ms pre-roll
 };
+
+export interface SilenceKeepAliveOptions {
+  /** RMS threshold below which a chunk counts as silence (default 0.004). */
+  silenceThreshold?: number;
+  /** Silence duration before switching to periodic keep-alive (default 2000 ms). */
+  keepAliveAfterMs?: number;
+  /** Interval between keep-alive signals while silent (default 1000 ms). */
+  keepAliveIntervalMs?: number;
+}
+
+export interface SilenceGateDecision {
+  isSpeech: boolean;
+  shouldForwardAudio: boolean;
+  shouldSendKeepAlive: boolean;
+  silentDurationMs: number;
+}
+
+/**
+ * Lightweight energy gate for persistent WebSocket streams.
+ * Keeps sending silence keep-alives after >2s of pure silence instead of
+ * closing the socket, avoiding reconnect latency when speech resumes.
+ */
+export class SilenceKeepAliveGate {
+  private readonly silenceThreshold: number;
+  private readonly keepAliveAfterMs: number;
+  private readonly keepAliveIntervalMs: number;
+  private silentDurationMs = 0;
+  private sinceLastKeepAliveMs = 0;
+
+  constructor(options?: SilenceKeepAliveOptions) {
+    this.silenceThreshold = options?.silenceThreshold ?? 0.004;
+    this.keepAliveAfterMs = options?.keepAliveAfterMs ?? SILENCE_KEEPALIVE_AFTER_MS;
+    this.keepAliveIntervalMs = options?.keepAliveIntervalMs ?? 1000;
+  }
+
+  process(rms: number, chunkDurationMs: number): SilenceGateDecision {
+    const duration = Math.max(0, chunkDurationMs);
+    if (rms >= this.silenceThreshold) {
+      this.silentDurationMs = 0;
+      this.sinceLastKeepAliveMs = 0;
+      return {
+        isSpeech: true,
+        shouldForwardAudio: true,
+        shouldSendKeepAlive: false,
+        silentDurationMs: 0,
+      };
+    }
+
+    this.silentDurationMs += duration;
+    if (this.silentDurationMs <= this.keepAliveAfterMs) {
+      return {
+        isSpeech: false,
+        shouldForwardAudio: true,
+        shouldSendKeepAlive: false,
+        silentDurationMs: this.silentDurationMs,
+      };
+    }
+
+    this.sinceLastKeepAliveMs += duration;
+    const shouldSendKeepAlive = this.sinceLastKeepAliveMs >= this.keepAliveIntervalMs;
+    if (shouldSendKeepAlive) {
+      this.sinceLastKeepAliveMs = 0;
+    }
+
+    return {
+      isSpeech: false,
+      shouldForwardAudio: false,
+      shouldSendKeepAlive,
+      silentDurationMs: this.silentDurationMs,
+    };
+  }
+
+  reset(): void {
+    this.silentDurationMs = 0;
+    this.sinceLastKeepAliveMs = 0;
+  }
+}
 
 /**
  * Computes root-mean-square (RMS) amplitude normalized to [0, 1].

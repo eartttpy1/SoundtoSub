@@ -36,7 +36,7 @@ export class RollingContextBuffer {
     return this.entries.map((entry) => ({ ...entry }));
   }
 
-  formatForPrompt(): string {
+  formatForPrompt(sourceLabel: string = 'JP', targetLabel: string = 'TH'): string {
     if (this.entries.length === 0) {
       return '';
     }
@@ -44,7 +44,7 @@ export class RollingContextBuffer {
     return this.entries
       .map(
         (entry, index) =>
-          `${index + 1}. JP: ${entry.sourceText} | TH: ${entry.translatedText}`,
+          `${index + 1}. ${sourceLabel}: ${entry.sourceText} | ${targetLabel}: ${entry.translatedText}`,
       )
       .join('\n');
   }

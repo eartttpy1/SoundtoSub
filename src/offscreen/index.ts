@@ -1,20 +1,28 @@
 import {
   DEFAULT_PCM_FRAME_SIZE,
+  PCM_CHUNK_DURATION_MS,
   PCM_PROCESSOR_NAME,
   TARGET_SAMPLE_RATE,
   isPcmChunkMessage,
 } from '../audio/constants';
-import { VoiceActivityDetector, type VadSegment } from '../audio/vad';
+import {
+  SilenceKeepAliveGate,
+  VoiceActivityDetector,
+  type VadOptions,
+  type VadSegment,
+} from '../audio/vad';
 import {
   createTranslationProvider,
   requiresProviderReconnect,
 } from '../services/providerFactory';
 import type { ProviderCallbacks, TranslationAudioProvider } from '../services/types';
 import {
+  SYNC_PROFILE_CONFIG,
   isExtensionMessage,
   type CaptureStatus,
   type ExtensionMessage,
   type SubtitlePayload,
+  type SyncProfile,
   type UserSettings,
 } from '../types/messages';
 
@@ -39,12 +47,28 @@ interface CapturePipelineState {
   workletNode: AudioWorkletNode | null;
   silentGainNode: GainNode | null;
   vad: VoiceActivityDetector;
+  silenceGate: SilenceKeepAliveGate;
   provider: TranslationAudioProvider;
   sessionId: number;
+  frameCount: number;
+  peakRms: number;
+  lastDiagnosticAt: number;
+  hasEmittedSegment: boolean;
 }
 
 let pipeline: CapturePipelineState | null = null;
 let sessionCounter = 0;
+let emitSequenceCounter = 0;
+
+function vadOptionsForProfile(syncProfile: SyncProfile): VadOptions {
+  const cfg = SYNC_PROFILE_CONFIG[syncProfile] ?? SYNC_PROFILE_CONFIG.balanced;
+  return {
+    sampleRate: TARGET_SAMPLE_RATE,
+    silenceFrames: Math.max(2, Math.round(cfg.endpointingMs / PCM_CHUNK_DURATION_MS)),
+    maxUtteranceMs: cfg.maxUtteranceMs,
+    interimIntervalMs: cfg.interimThrottleMs,
+  };
+}
 
 function safeSendRuntime(message: ExtensionMessage): void {
   try {
@@ -70,16 +94,38 @@ function emitStatus(
 }
 
 function emitInterim(payload: SubtitlePayload): void {
+  const sequenceId = payload.sequenceId ?? ++emitSequenceCounter;
+  const utteranceId = payload.utteranceId ?? payload.id;
   safeSendRuntime({
     type: 'SUBTITLE_INTERIM',
-    payload,
+    sequenceId,
+    utteranceId,
+    isFinal: false,
+    latencyMs: payload.latencyMs,
+    payload: {
+      ...payload,
+      sequenceId,
+      utteranceId,
+      isFinal: false,
+    },
   });
 }
 
 function emitFinal(payload: SubtitlePayload): void {
+  const sequenceId = payload.sequenceId ?? ++emitSequenceCounter;
+  const utteranceId = payload.utteranceId ?? payload.id;
   safeSendRuntime({
     type: 'SUBTITLE_FINAL',
-    payload,
+    sequenceId,
+    utteranceId,
+    isFinal: true,
+    latencyMs: payload.latencyMs,
+    payload: {
+      ...payload,
+      sequenceId,
+      utteranceId,
+      isFinal: true,
+    },
   });
 }
 
@@ -107,6 +153,15 @@ function createProviderCallbacks(
 }
 
 function dispatchSegment(state: CapturePipelineState, segment: VadSegment): void {
+  const isFirst = !state.hasEmittedSegment;
+  state.hasEmittedSegment = true;
+  if (isFirst) {
+    emitStatus(
+      'capturing',
+      state.tabId,
+      `Detected speech (${(segment.durationMs / 1000).toFixed(1)}s) — sending to ${state.settings.provider}...`,
+    );
+  }
   void state.provider.sendAudioChunk({
     samples: segment.samples,
     sampleRate: segment.sampleRate,
@@ -169,6 +224,7 @@ async function teardownPipeline(): Promise<void> {
 
     await active.provider.disconnect().catch(() => undefined);
     active.vad.reset();
+    active.silenceGate.reset();
 
     if (active.audioContext.state !== 'closed') {
       await active.audioContext.close().catch(() => undefined);
@@ -196,9 +252,8 @@ async function initAudioPipeline(
   // CRITICAL: Always route captured tab audio back to speakers so the tab is NOT muted.
   sourceNode.connect(audioContext.destination);
 
-  const vad = new VoiceActivityDetector({
-    sampleRate: TARGET_SAMPLE_RATE,
-  });
+  const vad = new VoiceActivityDetector(vadOptionsForProfile(settings.syncProfile));
+  const silenceGate = new SilenceKeepAliveGate();
   const provider = createTranslationProvider(settings);
 
   const state: CapturePipelineState = {
@@ -210,8 +265,13 @@ async function initAudioPipeline(
     workletNode: null,
     silentGainNode: null,
     vad,
+    silenceGate,
     provider,
     sessionId,
+    frameCount: 0,
+    peakRms: 0,
+    lastDiagnosticAt: Date.now(),
+    hasEmittedSegment: false,
   };
   pipeline = state;
 
@@ -263,6 +323,40 @@ async function initAudioPipeline(
       if (!isPcmChunkMessage(event.data)) {
         return;
       }
+      state.frameCount += 1;
+      if (event.data.rms > state.peakRms) {
+        state.peakRms = event.data.rms;
+      }
+      const now = Date.now();
+      if (!state.hasEmittedSegment && now - state.lastDiagnosticAt >= 2000) {
+        state.lastDiagnosticAt = now;
+        const levelHint =
+          state.peakRms < 0.001
+            ? 'no audio detected (check tab mute/volume)'
+            : `peak RMS ${state.peakRms.toFixed(4)}`;
+        emitStatus('capturing', tabId, `Listening… ${levelHint}`);
+        state.peakRms = 0;
+      }
+
+      const chunkDurationMs =
+        (event.data.samples.length / event.data.sampleRate) * 1000;
+      const gateDecision = state.silenceGate.process(event.data.rms, chunkDurationMs);
+
+      // Persistent WebSocket path: stream 100 ms PCM directly; send keep-alive after >2 s silence.
+      if (state.provider.sendStreamFrame) {
+        if (gateDecision.shouldForwardAudio) {
+          state.provider.sendStreamFrame({
+            samples: event.data.samples,
+            sampleRate: event.data.sampleRate,
+            rms: event.data.rms,
+            timestamp: now,
+          });
+        } else if (gateDecision.shouldSendKeepAlive) {
+          state.provider.sendKeepAlive?.();
+        }
+        return;
+      }
+
       const segment = state.vad.processFrame(event.data.samples, event.data.rms);
       if (segment) {
         dispatchSegment(state, segment);
@@ -289,6 +383,7 @@ async function handleSettingsUpdated(nextSettings: UserSettings): Promise<void> 
 
   const prevSettings = active.settings;
   active.settings = nextSettings;
+  active.vad.updateOptions(vadOptionsForProfile(nextSettings.syncProfile));
 
   if (!requiresProviderReconnect(prevSettings, nextSettings)) {
     active.provider.updateSettings(nextSettings);

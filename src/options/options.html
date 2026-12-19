@@ -62,28 +62,44 @@
           <div class="grid-2 top-gap">
             <div class="field">
               <label for="source-lang-input">Source Language / ภาษาต้นทาง</label>
-              <input id="source-lang-input" type="text" list="lang-suggestions" placeholder="ja" />
+              <select id="source-lang-input">
+                <option value="ja">Japanese / ญี่ปุ่น (ja)</option>
+                <option value="hi">Hindi / ฮินดี (hi)</option>
+                <option value="en">English / อังกฤษ (en)</option>
+                <option value="zh">Chinese / จีน (zh)</option>
+                <option value="ko">Korean / เกาหลี (ko)</option>
+                <option value="th">Thai / ไทย (th)</option>
+                <option value="auto">Auto-detect / ตรวจจับอัตโนมัติ (auto)</option>
+              </select>
             </div>
 
             <div class="field">
               <label for="target-lang-input">Target Language / ภาษาปลายทาง</label>
-              <input id="target-lang-input" type="text" list="lang-suggestions" placeholder="th" />
+              <select id="target-lang-input">
+                <option value="th">Thai / ไทย (th)</option>
+                <option value="en">English / อังกฤษ (en)</option>
+                <option value="hi">Hindi / ฮินดี (hi)</option>
+                <option value="ja">Japanese / ญี่ปุ่น (ja)</option>
+                <option value="zh">Chinese / จีน (zh)</option>
+                <option value="ko">Korean / เกาหลี (ko)</option>
+              </select>
             </div>
           </div>
 
-          <datalist id="lang-suggestions">
-            <option value="ja">Japanese</option>
-            <option value="th">Thai</option>
-            <option value="en">English</option>
-            <option value="zh">Chinese</option>
-            <option value="ko">Korean</option>
-          </datalist>
+          <div class="field top-gap">
+            <label for="sync-profile-select">Sync Speed Profile / โปรไฟล์ความเร็วซับสด</label>
+            <select id="sync-profile-select">
+              <option value="ultra-fast">Ultra-Fast (endpointing 300ms / throttle 200ms)</option>
+              <option value="balanced">Balanced (endpointing 500ms / throttle 300ms)</option>
+              <option value="accurate">Accurate (endpointing 800ms / throttle 400ms)</option>
+            </select>
+          </div>
 
           <label class="checkbox-row top-gap" for="dual-sub-checkbox">
             <input id="dual-sub-checkbox" type="checkbox" />
             <span>
               <strong>Dual Subtitles / แสดงซับไตเติลคู่</strong>
-              <small class="help-inline">แสดงภาษาต้นทาง (บน) คู่กับคำแปลภาษาไทย (ล่าง)</small>
+              <small class="help-inline">แสดงภาษาต้นทาง (บน) คู่กับคำแปลภาษาปลายทาง (ล่าง)</small>
             </span>
           </label>
         </section>

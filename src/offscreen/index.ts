@@ -1,0 +1,359 @@
+import {
+  DEFAULT_PCM_FRAME_SIZE,
+  PCM_PROCESSOR_NAME,
+  TARGET_SAMPLE_RATE,
+  isPcmChunkMessage,
+} from '../audio/constants';
+import { VoiceActivityDetector, type VadSegment } from '../audio/vad';
+import {
+  createTranslationProvider,
+  requiresProviderReconnect,
+} from '../services/providerFactory';
+import type { ProviderCallbacks, TranslationAudioProvider } from '../services/types';
+import {
+  isExtensionMessage,
+  type CaptureStatus,
+  type ExtensionMessage,
+  type SubtitlePayload,
+  type UserSettings,
+} from '../types/messages';
+
+interface ChromeTabAudioMandatoryConstraints {
+  chromeMediaSource: 'tab';
+  chromeMediaSourceId: string;
+}
+
+interface ChromeTabMediaStreamConstraints {
+  audio: {
+    mandatory: ChromeTabAudioMandatoryConstraints;
+  };
+  video: false;
+}
+
+interface CapturePipelineState {
+  tabId: number;
+  settings: UserSettings;
+  mediaStream: MediaStream;
+  audioContext: AudioContext;
+  sourceNode: MediaStreamAudioSourceNode;
+  workletNode: AudioWorkletNode | null;
+  silentGainNode: GainNode | null;
+  vad: VoiceActivityDetector;
+  provider: TranslationAudioProvider;
+  sessionId: number;
+}
+
+let pipeline: CapturePipelineState | null = null;
+let sessionCounter = 0;
+
+function safeSendRuntime(message: ExtensionMessage): void {
+  try {
+    void chrome.runtime.sendMessage(message).catch(() => undefined);
+  } catch {
+    // Ignore when extension runtime listeners are unavailable.
+  }
+}
+
+function emitStatus(
+  status: CaptureStatus,
+  tabId: number | undefined,
+  message?: string,
+  error?: string,
+): void {
+  safeSendRuntime({
+    type: 'STATUS_UPDATE',
+    status,
+    tabId,
+    message,
+    error,
+  });
+}
+
+function emitInterim(payload: SubtitlePayload): void {
+  safeSendRuntime({
+    type: 'SUBTITLE_INTERIM',
+    payload,
+  });
+}
+
+function emitFinal(payload: SubtitlePayload): void {
+  safeSendRuntime({
+    type: 'SUBTITLE_FINAL',
+    payload,
+  });
+}
+
+function createProviderCallbacks(
+  sessionId: number,
+  tabId: number,
+): ProviderCallbacks {
+  return {
+    onInterim: (payload) => {
+      if (pipeline?.sessionId === sessionId) {
+        emitInterim(payload);
+      }
+    },
+    onFinal: (payload) => {
+      if (pipeline?.sessionId === sessionId) {
+        emitFinal(payload);
+      }
+    },
+    onStatus: (status, message, error) => {
+      if (pipeline?.sessionId === sessionId) {
+        emitStatus(status, tabId, message, error);
+      }
+    },
+  };
+}
+
+function dispatchSegment(state: CapturePipelineState, segment: VadSegment): void {
+  void state.provider.sendAudioChunk({
+    samples: segment.samples,
+    sampleRate: segment.sampleRate,
+    isFinal: segment.isFinal,
+    durationMs: segment.durationMs,
+    timestamp: segment.startedAt,
+  });
+}
+
+async function captureTabAudioStream(streamId: string): Promise<MediaStream> {
+  const constraints: ChromeTabMediaStreamConstraints = {
+    audio: {
+      mandatory: {
+        chromeMediaSource: 'tab',
+        chromeMediaSourceId: streamId,
+      },
+    },
+    video: false,
+  };
+
+  return navigator.mediaDevices.getUserMedia(
+    constraints as unknown as MediaStreamConstraints,
+  );
+}
+
+async function teardownPipeline(): Promise<void> {
+  const active = pipeline;
+  pipeline = null;
+  if (!active) {
+    return;
+  }
+
+  try {
+    const trailing = active.vad.flush();
+    if (trailing) {
+      await active.provider
+        .sendAudioChunk({
+          samples: trailing.samples,
+          sampleRate: trailing.sampleRate,
+          isFinal: true,
+          durationMs: trailing.durationMs,
+          timestamp: trailing.startedAt,
+        })
+        .catch(() => undefined);
+    }
+    await active.provider.flush().catch(() => undefined);
+  } finally {
+    if (active.workletNode) {
+      active.workletNode.port.onmessage = null;
+      active.workletNode.disconnect();
+    }
+    if (active.silentGainNode) {
+      active.silentGainNode.disconnect();
+    }
+    active.sourceNode.disconnect();
+
+    for (const track of active.mediaStream.getTracks()) {
+      track.stop();
+    }
+
+    await active.provider.disconnect().catch(() => undefined);
+    active.vad.reset();
+
+    if (active.audioContext.state !== 'closed') {
+      await active.audioContext.close().catch(() => undefined);
+    }
+  }
+}
+
+async function initAudioPipeline(
+  streamId: string,
+  tabId: number,
+  settings: UserSettings,
+): Promise<void> {
+  await teardownPipeline();
+
+  const sessionId = ++sessionCounter;
+  const mediaStream = await captureTabAudioStream(streamId);
+
+  const audioContext = new AudioContext();
+  if (audioContext.state === 'suspended') {
+    await audioContext.resume();
+  }
+
+  const sourceNode = audioContext.createMediaStreamSource(mediaStream);
+
+  // CRITICAL: Always route captured tab audio back to speakers so the tab is NOT muted.
+  sourceNode.connect(audioContext.destination);
+
+  const vad = new VoiceActivityDetector({
+    sampleRate: TARGET_SAMPLE_RATE,
+  });
+  const provider = createTranslationProvider(settings);
+
+  const state: CapturePipelineState = {
+    tabId,
+    settings,
+    mediaStream,
+    audioContext,
+    sourceNode,
+    workletNode: null,
+    silentGainNode: null,
+    vad,
+    provider,
+    sessionId,
+  };
+  pipeline = state;
+
+  for (const track of mediaStream.getTracks()) {
+    track.addEventListener(
+      'ended',
+      () => {
+        if (pipeline?.sessionId === sessionId) {
+          void teardownPipeline().finally(() => {
+            emitStatus('idle', tabId, 'Tab audio capture ended.');
+          });
+        }
+      },
+      { once: true },
+    );
+  }
+
+  try {
+    // Load AudioWorklet module strictly from extension origin (CSP 'self' safe).
+    const workletUrl = chrome.runtime.getURL('pcm-processor.js');
+    await audioContext.audioWorklet.addModule(workletUrl);
+
+    if (pipeline?.sessionId !== sessionId) {
+      return;
+    }
+
+    const workletNode = new AudioWorkletNode(audioContext, PCM_PROCESSOR_NAME, {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+      processorOptions: {
+        targetSampleRate: TARGET_SAMPLE_RATE,
+        frameSize: DEFAULT_PCM_FRAME_SIZE,
+      },
+    });
+
+    // Pull audio through the worklet graph via a muted gain node without doubling tab audio.
+    const silentGainNode = audioContext.createGain();
+    silentGainNode.gain.value = 0;
+
+    sourceNode.connect(workletNode);
+    workletNode.connect(silentGainNode);
+    silentGainNode.connect(audioContext.destination);
+
+    workletNode.port.onmessage = (event: MessageEvent<unknown>) => {
+      if (pipeline?.sessionId !== sessionId) {
+        return;
+      }
+      if (!isPcmChunkMessage(event.data)) {
+        return;
+      }
+      const segment = state.vad.processFrame(event.data.samples, event.data.rms);
+      if (segment) {
+        dispatchSegment(state, segment);
+      }
+    };
+
+    state.workletNode = workletNode;
+    state.silentGainNode = silentGainNode;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await teardownPipeline();
+    emitStatus('error', tabId, undefined, `Failed to initialize AudioWorklet: ${message}`);
+    return;
+  }
+
+  await provider.connect(settings, createProviderCallbacks(sessionId, tabId));
+}
+
+async function handleSettingsUpdated(nextSettings: UserSettings): Promise<void> {
+  const active = pipeline;
+  if (!active) {
+    return;
+  }
+
+  const prevSettings = active.settings;
+  active.settings = nextSettings;
+
+  if (!requiresProviderReconnect(prevSettings, nextSettings)) {
+    active.provider.updateSettings(nextSettings);
+    return;
+  }
+
+  const previousProvider = active.provider;
+  const nextProvider = createTranslationProvider(nextSettings);
+  active.provider = nextProvider;
+  active.vad.reset();
+
+  await previousProvider.disconnect().catch(() => undefined);
+
+  if (pipeline?.sessionId !== active.sessionId) {
+    await nextProvider.disconnect().catch(() => undefined);
+    return;
+  }
+
+  await nextProvider.connect(
+    nextSettings,
+    createProviderCallbacks(active.sessionId, active.tabId),
+  );
+}
+
+chrome.runtime.onMessage.addListener((rawMessage: unknown) => {
+  if (!isExtensionMessage(rawMessage)) {
+    return false;
+  }
+
+  switch (rawMessage.type) {
+    case 'INIT_AUDIO': {
+      void initAudioPipeline(
+        rawMessage.streamId,
+        rawMessage.tabId,
+        rawMessage.settings,
+      ).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        emitStatus('error', rawMessage.tabId, undefined, `Audio capture failed: ${message}`);
+        void teardownPipeline();
+      });
+      return false;
+    }
+
+    case 'SETTINGS_UPDATED': {
+      void handleSettingsUpdated(rawMessage.settings).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        emitStatus('error', pipeline?.tabId, undefined, `Failed to apply settings: ${message}`);
+      });
+      return false;
+    }
+
+    case 'STOP_CAPTURE': {
+      void teardownPipeline();
+      return false;
+    }
+
+    default:
+      return false;
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  void teardownPipeline();
+});
+
+window.addEventListener('beforeunload', () => {
+  void teardownPipeline();
+});

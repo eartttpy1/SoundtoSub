@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "LiveSub JP-TH",
+  "version": "0.1.0",
+  "description": "Real-time Japanese to Thai live subtitle extension (BYOK, client-side only).",
+  "permissions": ["tabCapture", "offscreen", "storage", "activeTab"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "src/popup/popup.html",
+    "default_title": "LiveSub JP-TH"
+  },
+  "options_page": "src/options/options.html",
+  "content_scripts": [
+    {
+      "matches": ["*://*.bilibili.com/*", "*://*.youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LiveSub JP-TH Settings / ตั้งค่า</title>
+    <link rel="stylesheet" href="./options.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <h1>LiveSub JP-TH Settings</h1>
+            <p class="subtitle">ตั้งค่าผู้ให้บริการแปล ภาษา รูปแบบซับไตเติล และคำศัพท์เฉพาะ (BYOK)</p>
+          </div>
+        </div>
+      </header>
+
+      <form id="settings-form" class="sections" autocomplete="off">
+        <section class="card">
+          <div class="card-header">
+            <h2>1. Translation Provider &amp; API Key</h2>
+            <p class="card-desc">ผู้ให้บริการแปลภาษา และกุญแจ API ของคุณเอง (Client-Side Only)</p>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="provider-select">Provider / ผู้ให้บริการ</label>
+              <select id="provider-select">
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="groq">Groq</option>
+                <option value="custom">Custom Endpoint</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="api-key-input">API Key / คีย์ API</label>
+              <div class="input-with-btn">
+                <input
+                  id="api-key-input"
+                  type="password"
+                  placeholder="Enter your API key..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button id="toggle-key-btn" type="button" class="btn btn-secondary btn-sm">
+                  Show
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="privacy-note" role="note">
+            <strong>Privacy (BYOK):</strong>
+            คีย์ API จะถูกเก็บไว้ใน <code>chrome.storage.local</code> บนเครื่องนี้เท่านั้น และไม่มีการส่งไปยังเซิร์ฟเวอร์กลางใด ๆ /
+            Your API key is stored strictly in <code>chrome.storage.local</code> on this device only.
+          </div>
+
+          <div class="grid-2 top-gap">
+            <div class="field">
+              <label for="source-lang-input">Source Language / ภาษาต้นทาง</label>
+              <input id="source-lang-input" type="text" list="lang-suggestions" placeholder="ja" />
+            </div>
+
+            <div class="field">
+              <label for="target-lang-input">Target Language / ภาษาปลายทาง</label>
+              <input id="target-lang-input" type="text" list="lang-suggestions" placeholder="th" />
+            </div>
+          </div>
+
+          <datalist id="lang-suggestions">
+            <option value="ja">Japanese</option>
+            <option value="th">Thai</option>
+            <option value="en">English</option>
+            <option value="zh">Chinese</option>
+            <option value="ko">Korean</option>
+          </datalist>
+
+          <label class="checkbox-row top-gap" for="dual-sub-checkbox">
+            <input id="dual-sub-checkbox" type="checkbox" />
+            <span>
+              <strong>Dual Subtitles / แสดงซับไตเติลคู่</strong>
+              <small class="help-inline">แสดงภาษาต้นทาง (บน) คู่กับคำแปลภาษาไทย (ล่าง)</small>
+            </span>
+          </label>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>2. Subtitle Style &amp; Live Preview</h2>
+            <p class="card-desc">ปรับแต่งหน้าตาซับไตเติลบนวิดีโอ พร้อมตัวอย่างแสดงผลทันที</p>
+          </div>
+
+          <div class="style-layout">
+            <div class="style-controls">
+              <div class="field">
+                <div class="label-row">
+                  <label for="font-size-input">Font Size / ขนาดตัวอักษร</label>
+                  <span id="font-size-value" class="value-badge">24px</span>
+                </div>
+                <input id="font-size-input" type="range" min="14" max="48" step="1" />
+              </div>
+
+              <div class="grid-2">
+                <div class="field">
+                  <label for="text-color-input">Text Color / สีตัวอักษร</label>
+                  <div class="color-control">
+                    <input id="text-color-input" type="color" />
+                    <span id="text-color-value" class="mono">#ffffff</span>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="bg-color-input">Background / สีพื้นหลัง</label>
+                  <div class="color-control">
+                    <input id="bg-color-input" type="color" />
+                    <span id="bg-color-value" class="mono">#000000</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="label-row">
+                  <label for="bg-opacity-input">Background Opacity / ความทึบพื้นหลัง</label>
+                  <span id="bg-opacity-value" class="value-badge">65%</span>
+                </div>
+                <input id="bg-opacity-input" type="range" min="0" max="100" step="1" />
+              </div>
+
+              <div class="grid-2">
+                <div class="field">
+                  <label for="position-select">Position / ตำแหน่ง</label>
+                  <select id="position-select">
+                    <option value="bottom">Bottom / ด้านล่าง</option>
+                    <option value="top">Top / ด้านบน</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <div class="label-row">
+                    <label for="offset-input">Vertical Offset / ระยะห่าง</label>
+                    <span id="offset-value" class="value-badge">64px</span>
+                  </div>
+                  <input id="offset-input" type="range" min="8" max="200" step="2" />
+                </div>
+              </div>
+            </div>
+
+            <div class="preview-stage" aria-label="Subtitle live preview">
+              <div class="preview-label">Live Preview / ตัวอย่าง</div>
+              <div id="preview-anchor" class="preview-anchor">
+                <div id="preview-box" class="preview-box">
+                  <div id="preview-source" class="preview-source">
+                    大丈夫、僕 最強だから。
+                  </div>
+                  <div id="preview-target" class="preview-target">
+                    ไม่เป็นไร เพราะฉันแข็งแกร่งที่สุดยังไงล่ะ
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header row-between">
+            <div>
+              <h2>3. Custom Glossary / คำศัพท์เฉพาะ</h2>
+              <p class="card-desc">
+                กำหนดชื่อตัวละครหรือศัพท์เฉพาะเพื่อให้แปลได้ตรงใจ เช่น <code>五条悟</code> → <code>โกะโจ ซาโตรุ</code>
+              </p>
+            </div>
+            <button id="add-glossary-btn" type="button" class="btn btn-accent">
+              + Add Term / เพิ่มคำ
+            </button>
+          </div>
+
+          <div id="glossary-list" class="glossary-list"></div>
+          <p id="glossary-empty" class="empty-hint">
+            ยังไม่มีคำศัพท์เฉพาะ กดปุ่ม “+ Add Term / เพิ่มคำ” เพื่อเพิ่มรายการ
+          </p>
+        </section>
+
+        <div class="save-bar">
+          <div class="save-status-group">
+            <span id="save-status" class="save-status" aria-live="polite"></span>
+          </div>
+          <div class="save-actions">
+            <button id="reset-btn" type="button" class="btn btn-ghost">
+              Reset Defaults / คืนค่าเริ่มต้น
+            </button>
+            <button id="save-btn" type="submit" class="btn btn-primary">
+              Save Settings / บันทึกการตั้งค่า
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+    <script type="module" src="./index.ts"></script>
+  </body>
+</html>

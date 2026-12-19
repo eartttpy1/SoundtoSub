@@ -1,0 +1,20 @@
+{
+  "name": "livesub-jp-th",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open-source client-side BYOK Chrome Extension (MV3) for real-time Japanese to Thai video subtitles.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite build --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5",
+    "vitest": "^2.1.8"
+  }
+}

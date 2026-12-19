@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LiveSub JP-TH</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <h1 class="title">LiveSub JP-TH</h1>
+            <p class="subtitle">Real-time Live Captions</p>
+          </div>
+        </div>
+        <button
+          id="open-options-btn"
+          class="icon-btn"
+          type="button"
+          title="Open Settings / ตั้งค่า"
+          aria-label="Open Settings"
+        >
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="3" />
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+            />
+          </svg>
+        </button>
+      </header>
+
+      <section class="card status-card" aria-live="polite">
+        <div class="status-row">
+          <span class="section-label">Status</span>
+          <span id="status-badge" class="badge" data-status="idle">
+            <span class="badge-dot" aria-hidden="true"></span>
+            <span id="status-badge-text">Idle</span>
+          </span>
+        </div>
+        <p id="status-message" class="status-message hidden"></p>
+        <div id="api-key-warning" class="warning-banner hidden">
+          <span>API key not set. Open Settings to add your key.</span>
+          <button id="warning-options-btn" class="link-btn" type="button">
+            Settings
+          </button>
+        </div>
+      </section>
+
+      <section class="actions">
+        <button id="start-btn" class="btn btn-primary" type="button">
+          Start Capture
+        </button>
+        <button id="stop-btn" class="btn btn-secondary" type="button">
+          Stop
+        </button>
+      </section>
+
+      <section class="card toggle-card">
+        <label class="toggle-row" for="dual-sub-toggle">
+          <div>
+            <div class="toggle-title">Dual Subtitles</div>
+            <div class="toggle-desc">Show source + translated (JP + TH)</div>
+          </div>
+          <span class="switch">
+            <input id="dual-sub-toggle" type="checkbox" />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </section>
+
+      <section class="card history-card">
+        <div class="history-header">
+          <span class="section-label">Transcript History</span>
+          <span id="history-count" class="count-pill">0 cues</span>
+        </div>
+        <div class="history-actions">
+          <button id="export-srt-btn" class="btn btn-accent" type="button">
+            Export .srt
+          </button>
+          <button id="clear-history-btn" class="btn btn-ghost" type="button">
+            Clear
+          </button>
+        </div>
+        <p id="feedback-message" class="feedback hidden" aria-live="polite"></p>
+      </section>
+
+      <footer class="footer">
+        <span id="provider-meta" class="meta">GEMINI · JA → TH</span>
+        <button id="footer-options-btn" class="link-btn" type="button">
+          Options
+        </button>
+      </footer>
+    </main>
+    <script type="module" src="./index.ts"></script>
+  </body>
+</html>
